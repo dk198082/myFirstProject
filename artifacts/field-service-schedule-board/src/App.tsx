@@ -98,10 +98,12 @@ function Layout({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen bg-background flex flex-col">
       <header className="flex flex-wrap items-center gap-x-4 gap-y-2 px-6 py-4 border-b border-border bg-sidebar text-sidebar-foreground">
+        {/* {!isEmbedded && ( */}
         <div className="flex items-center gap-2">
           <CalendarRange className="h-5 w-5 text-sidebar-primary" />
           <span className="font-semibold tracking-tight">Field Service Schedule Board</span>
         </div>
+         {/* )} */}
         <nav className="flex flex-wrap items-center gap-1" aria-label="Main navigation">
           <NavLink href="/" alias="/schedule-board">
             <span className="inline-flex items-center gap-1.5">
