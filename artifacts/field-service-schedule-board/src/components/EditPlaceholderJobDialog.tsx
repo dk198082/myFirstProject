@@ -4,6 +4,7 @@ import {
   useDeleteWbPlaceholderJob,
   useGetWbServiceLocation,
   getListWbPlaceholderJobsQueryKey,
+  getGetWbResourceUtilizationQueryKey,
   getGetWbServiceLocationQueryKey,
   type PlaceholderJob,
 } from "@workspace/api-client-react";
@@ -91,8 +92,8 @@ export function EditPlaceholderJobDialog({
   const [city, setCity] = useState(job.city ?? "");
   const [state, setStateVal] = useState(job.state ?? "");
   const [jobStatus, setJobStatus] = useState(job.status ?? "");
-  const [startTime, setStartTime] = useState(toLocalInput(job.start_time));
-  const [endTime, setEndTime] = useState(toLocalInput(job.end_time));
+  const [startTime, setStartTime] = useState(job.start_time ? toLocalInput(job.start_time) : "");
+  const [endTime, setEndTime] = useState(job.end_time ? toLocalInput(job.end_time) : "");
   const [notes, setNotes] = useState(job.notes ?? "");
   const [colorIndex, setColorIndex] = useState<number | null>(job.color_index ?? defaultColorIndex);
 
@@ -107,8 +108,10 @@ export function EditPlaceholderJobDialog({
     },
   );
 
-  const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+    void queryClient.invalidateQueries({ queryKey: getGetWbResourceUtilizationQueryKey() });
+  };
 
   const updateMutation = useUpdateWbPlaceholderJob({
     mutation: {
@@ -116,13 +119,13 @@ export function EditPlaceholderJobDialog({
         const selectedTechnician =
           technicians.find((technician) => technician.id === selectedTechnicianId)?.name ??
           technicianName;
-        toast({ title: "Placeholder job updated", description: `Updated for ${selectedTechnician}.` });
+        toast({ title: "Potential Job updated", description: `Updated for ${selectedTechnician}.` });
         invalidate();
         onClose();
       },
       onError: (err) => {
         toast({
-          title: "Failed to update placeholder job",
+          title: "Failed to update Potential Job",
           description: err instanceof Error ? err.message : "Unknown error",
           variant: "destructive",
         });
@@ -133,13 +136,13 @@ export function EditPlaceholderJobDialog({
   const deleteMutation = useDeleteWbPlaceholderJob({
     mutation: {
       onSuccess: () => {
-        toast({ title: "Placeholder job removed" });
+        toast({ title: "Potential Job removed" });
         invalidate();
         onClose();
       },
       onError: (err) => {
         toast({
-          title: "Failed to remove placeholder job",
+          title: "Failed to remove Potential Job",
           description: err instanceof Error ? err.message : "Unknown error",
           variant: "destructive",
         });
@@ -184,6 +187,7 @@ export function EditPlaceholderJobDialog({
         end_time: end,
         notes: notes.trim() || null,
         status: (jobStatus || null) as Parameters<typeof updateMutation.mutate>[0]["data"]["status"],
+        // Saved colours persist across assignment changes, including queue lanes.
         color_index: colorIndex,
       },
     });
@@ -195,7 +199,7 @@ export function EditPlaceholderJobDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="w-[calc(100vw-2rem)] max-w-sm flex flex-col max-h-[90vh]">
         <DialogHeader className="shrink-0">
-          <DialogTitle>Edit placeholder job</DialogTitle>
+          <DialogTitle>Edit Potential Job</DialogTitle>
           <DialogDescription>
             {technicians.find((technician) => technician.id === selectedTechnicianId)?.name ??
               (selectedTechnicianId ? technicianName : "Technician required")}{" "}

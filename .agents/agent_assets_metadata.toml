@@ -84,3 +84,17 @@ mtime_ms = 1790190112890
 storage_uri = "gcs://replit-rams-assets-kirk/rams/assets/repl:9b96c305-90c2-4d6f-b802-c99a1cd8fce4/21621633-6b82-4c9e-b15c-ed4ebb1a848e/f806a1f8-6fe2-4f27-a1a6-b461eeebae68"
 storage_version_token = "1790190126810369"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "1Z-fzmSNRgYRchkAGFW1j"
+uri = "file://docs/publishing-postgres-safety.html"
+type = "html"
+title = "Publishing and PostgreSQL safety guide"
+description = "A release checklist explaining Replit-managed production schema changes, the external CRM database, and this app’s current startup-time database update."
+logical_id = "7d2c5349-084e-4e33-bba6-2c0ae5cca744"
+content_hash = "sha256:3228579e3b2c69da558823f4206fb104dc44ce79abcbd2cce90773fdd8bba6a9"
+size = 12546
+mtime_ms = 1796367161997
+storage_uri = "gcs://replit-rams-assets-kirk/rams/assets/repl:9b96c305-90c2-4d6f-b802-c99a1cd8fce4/7d2c5349-084e-4e33-bba6-2c0ae5cca744/f02bb038-6c85-49d7-be8d-1e7f32049dd2"
+storage_version_token = "1796367179027313"
+content_type = "text/html"

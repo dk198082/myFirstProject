@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
+import { useUnscheduleCustomBlocks } from "@/hooks/useUnscheduleCustomBlocks";
+import { customJobEndTime, customJobDurationLabel } from "@/lib/customJobDuration";
 import { SAVE_RECHECK_MS } from "@/lib/refreshTiming";
 import {
+  useSchedulePeriod, startOfWeekISO, startOfMonthISO, addDaysISO, addMonthsISO,
+  type ScheduleView as ViewMode,
+} from "@/hooks/useSchedulePeriod";
+import {
   useGetWbScheduleBoard,
-  useGetWbIngestionStatus,
   useGetWbUnscheduledJobs,
   useGetWbResourceUtilization,
   useSaveWbBooking,
@@ -19,7 +24,6 @@ import {
   getSearchWbJobsQueryKey,
   getListWbWorkOrdersQueryKey,
   getGetWbScheduleBoardQueryKey,
-  getGetWbIngestionStatusQueryKey,
   getGetWbResourceUtilizationQueryKey,
   getGetWbUnscheduledJobsQueryKey,
   getListWbScheduleBlocksQueryKey,
@@ -45,6 +49,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
+  Inbox,
+  ArrowLeft,
   CalendarClock,
   ChevronLeft,
   ChevronRight,
@@ -71,6 +77,7 @@ import {
 import { EditBookingDialog } from "@/components/EditBookingDialog";
 import { AddBlockDialog } from "@/components/AddBlockDialog";
 import { EditBlockDialog } from "@/components/EditBlockDialog";
+import { UnscheduledCustomJobs } from "@/components/UnscheduledCustomJobs";
 import { EditPlaceholderJobDialog } from "@/components/EditPlaceholderJobDialog";
 import { CalendarReportDialog, type CalendarReportTech } from "@/components/CalendarReportDialog";
 import { postalCodeForDisplay } from "@/lib/calendarReportApi";
@@ -81,34 +88,26 @@ import {
   wouldDropConflict,
 } from "@/lib/conflicts";
 import { planDrop } from "@/lib/dropPlan";
+import { isCalendarTechnicianVisible, visibleCalendarTechnicians } from "@/lib/calendarTechnicians";
+import { calendarMoveItems, defaultUnscheduledStart } from "@/lib/calendarMultiMove";
+import { useCalendarMultiMove } from "@/hooks/useCalendarMultiMove";
+import { CalendarSelectionContext, useCalendarSelection } from "@/components/CalendarSelectionContext";
+import { customJobRegions, customJobRegionId, isDatedScheduleBlock } from "@/lib/unscheduledCustomJobs";
+import { isDatedPotentialJob, potentialJobDetails, type DatedPotentialJob } from "@/lib/unscheduledPotentialJobs";
+import { MoveCalendarItemsDialog } from "@/components/MoveCalendarItemsDialog";
+import {
+  isUnassignedKey,
+  withUnassignedLanes,
+  aggregatedUnassignedGroup,
+  laneRegionName,
+  ALL_UNASSIGNED_GROUP_ID,
+  unassignedDestinations,
+  containsBooking,
+  regionBadgeLabel,
+  BOOKING_INTO_UNASSIGNED_MESSAGE,
+} from "@/lib/unassignedLanes";
 
-type ViewMode = "week" | "month" | "tech";
 type GroupByMode = "tech-region" | "service-location";
-
-function startOfWeekISO(d: Date): string {
-  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-  const day = date.getUTCDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  date.setUTCDate(date.getUTCDate() + diff);
-  return date.toISOString().slice(0, 10);
-}
-
-function startOfMonthISO(d: Date): string {
-  return new Date(Date.UTC(d.getFullYear(), d.getMonth(), 1)).toISOString().slice(0, 10);
-}
-
-function addDaysISO(iso: string, days: number): string {
-  const d = new Date(iso + "T00:00:00Z");
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
-function addMonthsISO(iso: string, months: number): string {
-  const d = new Date(iso + "T00:00:00Z");
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + months, 1))
-    .toISOString()
-    .slice(0, 10);
-}
 
 function addYearsISO(iso: string, years: number): string {
   const d = new Date(iso + "T00:00:00Z");
@@ -143,7 +142,7 @@ function fmtDayHeader(iso: string, mode: ViewMode): { dow: string; date: string 
   };
 }
 
-function fmtRangeLabel(start: string, dayCount: number, mode: ViewMode): string {
+export function fmtRangeLabel(start: string, dayCount: number, mode: ViewMode): string {
   const s = new Date(start + "T00:00:00Z");
   if (mode === "month") {
     return s.toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
@@ -284,7 +283,7 @@ function regionColorIndex(
   return map[regionName ?? ""] ?? 0;
 }
 
-function regionPaletteEntry(
+export function regionPaletteEntry(
   regionName: string | null | undefined,
   kind: RegionColorKind = "standard",
 ) {
@@ -531,6 +530,19 @@ function ChipNotes({ notes, className }: { notes: string; className: string }) {
   );
 }
 
+function UnassignedLaneSummary({ regionName }: { regionName: string }) {
+  return (
+    <div className="mt-0.5 space-y-0.5" data-testid="text-unassigned-lane-summary">
+      <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+        <span className={`rounded-sm border px-1 font-mono text-[9px] font-bold leading-[14px] ${regionPaletteEntry(regionName).chip}`}>
+          {regionBadgeLabel(regionName)}
+        </span>
+        <span>Regional queue</span>
+      </div>
+    </div>
+  );
+}
+
 function BlockChip({
   block,
   dayIso,
@@ -552,14 +564,20 @@ function BlockChip({
   onDragEnd?: () => void;
   isDragging?: boolean;
   regionName: string;
+  /** When set, shows the literal region indicator (always on Unassigned lanes). */
 }) {
+  const multiSelect = useCalendarSelection();
+  const selectionKey = `block:${block.id}`;
+  const selected = multiSelect?.selectedKeys.has(selectionKey) ?? false;
+  const groupDragging = multiSelect?.draggingKeys.has(selectionKey) ?? false;
   const isDriveTime = block.block_type === "drive_time";
   const isPTO = block.block_type === "pto";
   const isCustom = block.block_type === "custom";
-  const duration = fmtBlockDuration(block.start_time, block.end_time);
+  const undated = !!customJobRegionId(block.technician_id);
+  const duration = block.start_time && block.end_time ? fmtBlockDuration(block.start_time, block.end_time) : "";
 
-  const startDay = block.start_time.slice(0, 10);
-  const endDay = effectiveEndDay(block.end_time);
+  const startDay = block.start_time?.slice(0, 10) ?? "";
+  const endDay = block.end_time ? effectiveEndDay(block.end_time) : "";
   const isMultiDay = endDay > startDay;
   const dayCount = isMultiDay
     ? Math.round(
@@ -582,8 +600,9 @@ function BlockChip({
   // For multi-day blocks (rendered once per day), only the start-day chip moves
   // the block and only the end-day chip exposes the stretch handle, so the
   // affordances always act on the block's real boundaries.
-  const canDrag = !!onDragStart && (!dayIso || dayIso === startDay);
-  const showResizeHandle = !!onResizeStart && (!dayIso || dayIso === endDay);
+  const canDrag = !!onDragStart && (!dayIso || dayIso === startDay || selected) && !multiSelect?.busy;
+  const interactive = !!onEdit || canDrag;
+  const showResizeHandle = !!onResizeStart && (!dayIso || dayIso === endDay) && !selected && !multiSelect?.busy;
 
   // HOVER DISABLED — to restore: replace <> with <Tooltip>, uncomment
   // <TooltipTrigger asChild> / </TooltipTrigger>, and the <TooltipContent> block.
@@ -591,24 +610,31 @@ function BlockChip({
     <>
       {/* <TooltipTrigger asChild> */}
       <div
-        role="button"
-        tabIndex={0}
+        role={interactive ? "button" : undefined}
+        tabIndex={interactive ? 0 : undefined}
         draggable={canDrag}
-        onClick={onEdit}
-        onKeyDown={(e) => e.key === "Enter" && onEdit?.()}
+        onClick={event => { if (multiSelect) multiSelect.click(selectionKey, event, onEdit); else onEdit?.(); }}
+        onKeyDown={event => {
+          if (!interactive || event.currentTarget !== event.target || (event.key !== "Enter" && event.key !== " ")) return;
+          event.preventDefault();
+          if (multiSelect) multiSelect.click(selectionKey, event, onEdit); else onEdit?.();
+        }}
+        aria-pressed={interactive && multiSelect ? selected : undefined}
+        data-testid={`chip-block-${block.id}`}
         onDragStart={(e) => {
           if (!canDrag) {
             e.preventDefault();
             return;
           }
           onDragStart?.();
+          multiSelect?.beginDrag(selectionKey, dayIso);
           if (e.dataTransfer) {
             e.dataTransfer.effectAllowed = "move";
             e.dataTransfer.setData("text/plain", String(block.id));
           }
         }}
         onDragEnd={() => onDragEnd?.()}
-        className={`relative w-full rounded border text-[11px] px-1.5 py-1 leading-tight cursor-pointer hover:brightness-95 transition-[filter] ${chipCls} ${isDragging ? "opacity-40" : ""}`}
+        className={`relative w-full rounded border text-[11px] px-1.5 py-1 leading-tight ${interactive ? "cursor-pointer hover:brightness-95 transition-[filter]" : ""} ${chipCls} ${isDragging || groupDragging ? "opacity-40" : ""} ${selected ? "outline outline-2 outline-blue-600 outline-offset-1" : ""}`}
       >
         <div className="flex items-center gap-1">
           {isDriveTime ? (
@@ -619,7 +645,7 @@ function BlockChip({
             <Pencil className="h-3 w-3 shrink-0" />
           )}
           <span className="min-w-0 flex-1 font-semibold whitespace-normal break-words">{label}</span>
-          {onDelete && <button
+          {onDelete && !selected && !multiSelect?.busy && <button
             type="button"
             className="ml-auto shrink-0 opacity-50 hover:opacity-100 transition-opacity"
             onClick={(e) => {
@@ -631,9 +657,18 @@ function BlockChip({
             <X className="h-3 w-3" />
           </button>}
         </div>
-        <div className="opacity-80 whitespace-normal break-words">
+        {isCustom && block.duration_days != null ? <div className="opacity-80" data-testid={`text-custom-job-duration-${block.id}`}>
+          Duration: {customJobDurationLabel(block.duration_days)}
+        </div> : !undated && <div className="opacity-80 whitespace-normal break-words">
           {isMultiDay ? `${dayCount} days` : duration}
-        </div>
+        </div>}
+        {isCustom && (block.customer_name || block.city || block.state || block.status) && (
+          <div className="space-y-0.5 opacity-80" data-testid={`text-custom-job-details-${block.id}`}>
+            {block.customer_name && <div className="whitespace-normal break-words">{block.customer_name}</div>}
+            {(block.city || block.state) && <div>{[block.city, block.state].filter(Boolean).join(", ")}</div>}
+            {block.status && <div className="whitespace-normal break-words">{block.status}</div>}
+          </div>
+        )}
         {block.notes && (
           <ChipNotes notes={block.notes} className="opacity-60 truncate" />
         )}
@@ -711,9 +746,14 @@ function PlaceholderJobChip({
   isDragging?: boolean;
   dimmed?: boolean;
   regionName: string;
+  /** When set, shows the literal region indicator (always on Unassigned lanes). */
   /** A CRM booking exists at this Potential Job's service location on this rendered date. */
   hasScheduledJobAtServiceLocation?: boolean;
 }) {
+  const multiSelect = useCalendarSelection();
+  const selectionKey = `ph:${job.id}`;
+  const selected = multiSelect?.selectedKeys.has(selectionKey) ?? false;
+  const groupDragging = multiSelect?.draggingKeys.has(selectionKey) ?? false;
   const colorCls = job.color_index != null
      ? TECH_PALETTE[job.color_index]?.chip ?? regionPaletteEntry(regionName, "potential").chip
      : regionPaletteEntry(regionName, "potential").chip;
@@ -732,15 +772,16 @@ function PlaceholderJobChip({
             ariaLabel: "This Potential Job has a credit card",
           }
         : null;
-  const duration = fmtBlockDuration(job.start_time, job.end_time);
+  const undated = !isDatedPotentialJob(job);
+  const duration = undated ? "" : fmtBlockDuration(job.start_time!, job.end_time!);
   const location = [
     job.city,
     job.state,
     postalCodeForDisplay(job.country, job.postal_code),
   ].filter(Boolean).join(", ");
 
-  const startDay = job.start_time.slice(0, 10);
-  const endDay = effectiveEndDay(job.end_time);
+  const startDay = job.start_time?.slice(0, 10) ?? "";
+  const endDay = job.end_time ? effectiveEndDay(job.end_time) : "";
   const isMultiDay = endDay > startDay;
   const dayCount = isMultiDay
     ? Math.round(
@@ -753,7 +794,7 @@ function PlaceholderJobChip({
   // the start-day chip moves the job and only the end-day chip exposes the
   // stretch handle, so the affordances always act on the job's real boundaries.
   const canDrag = !!onDragStart && (!dayIso || dayIso === startDay);
-  const showResizeHandle = !!onResizeStart && (!dayIso || dayIso === endDay);
+  const showResizeHandle = !undated && !!onResizeStart && (!dayIso || dayIso === endDay) && !selected && !multiSelect?.busy;
 
   // When a service location is linked, prefetch its detail (equipment, contact)
   // so the rich tooltip is ready on hover. Cache is shared across all chips for
@@ -778,22 +819,29 @@ function PlaceholderJobChip({
       <div
         role="button"
         tabIndex={0}
-        draggable={canDrag}
-        onClick={onEdit}
-        onKeyDown={(e) => e.key === "Enter" && onEdit?.()}
+        draggable={(canDrag || (selected && !!onDragStart)) && !multiSelect?.busy}
+        onClick={event => { if (multiSelect) multiSelect.click(selectionKey, event, onEdit); else onEdit?.(); }}
+        onKeyDown={event => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          if (multiSelect) multiSelect.click(selectionKey, event, onEdit); else onEdit?.();
+        }}
+        aria-pressed={selected}
+        data-testid={`chip-potential-${job.id}`}
         onDragStart={(e) => {
-          if (!canDrag) {
+          if ((!canDrag && !selected) || multiSelect?.busy) {
             e.preventDefault();
             return;
           }
           onDragStart?.();
+          multiSelect?.beginDrag(selectionKey, dayIso);
           if (e.dataTransfer) {
             e.dataTransfer.effectAllowed = "move";
             e.dataTransfer.setData("text/plain", String(job.id));
           }
         }}
         onDragEnd={() => onDragEnd?.()}
-        className={`relative w-full rounded border border-dashed text-[11px] px-1.5 py-1 leading-tight cursor-pointer transition-colors ${colorCls} ${isDragging ? "opacity-40" : ""} ${dimmed ? "opacity-20" : ""}`}
+        className={`relative w-full rounded border border-dashed text-[11px] px-1.5 py-1 leading-tight cursor-pointer transition-colors ${colorCls} ${isDragging || groupDragging ? "opacity-40" : ""} ${dimmed ? "opacity-20" : ""} ${selected ? "outline outline-2 outline-blue-600 outline-offset-1" : ""}`}
       >
         {/* Diagonal stripe overlay — marks this as a potential job */}
         <div
@@ -810,7 +858,7 @@ function PlaceholderJobChip({
             <span>Scheduled in CRM - Please review</span>
           </div>
         )}
-        {onDelete && <button
+        {onDelete && !selected && !multiSelect?.busy && <button
           type="button"
           className="absolute top-0.5 right-0.5 z-10 opacity-40 hover:opacity-100 transition-opacity"
           onClick={(e) => {
@@ -821,7 +869,11 @@ function PlaceholderJobChip({
         >
           <X className="h-3 w-3" />
         </button>}
-        <div className="relative opacity-90 whitespace-normal break-words pr-3">{job.customer_name || job.title}</div>
+        <div className="relative flex items-start gap-1 pr-3">
+          <span className="min-w-0 opacity-90 whitespace-normal break-words">{job.customer_name || job.title}</span>
+        </div>
+        {undated && <div className="relative text-[10px] font-medium opacity-70">Potential Job</div>}
+        {undated && job.duration_days != null && <div className="relative opacity-70">Duration: {customJobDurationLabel(job.duration_days)}</div>}
         {location && <div className="relative opacity-70 whitespace-normal break-words">{location}</div>}
         {job.status && !paymentNotification && (
           <div className="relative opacity-60 whitespace-normal break-words">{job.status}</div>
@@ -1013,11 +1065,16 @@ function JobChip({
   /** Dispatcher note stored locally (not from CRM). */
   localNote?: string | null;
 }) {
+  const multiSelect = useCalendarSelection();
+  const selectionKey = `job:${job.booking_id}`;
+  const selected = multiSelect?.selectedKeys.has(selectionKey) ?? false;
+  const groupDragging = multiSelect?.draggingKeys.has(selectionKey) ?? false;
   const isCancelled = (job.system_status ?? "").toLowerCase() === "cancelled";
   const spanStart = job.span_start_day ?? job.day_index;
   const spanEnd = job.span_end_day ?? job.day_index;
   const isMultiDay = spanEnd > spanStart;
   const isStartChip = !isMultiDay || job.day_index <= spanStart;
+  const canDrag = !!onDragStart && (isStartChip || selected) && !multiSelect?.busy;
   const dayPos = job.span_day_number ?? job.day_index - spanStart + 1;
   const dayTotal = job.span_day_count ?? spanEnd - spanStart + 1;
   const location = [
@@ -1028,21 +1085,24 @@ function JobChip({
   const chip = (
     <button
       type="button"
-      draggable={isStartChip}
-      onClick={onOpen}
+      draggable={canDrag}
+      disabled={multiSelect?.busy}
+      aria-pressed={selected}
+      onClick={event => { if (multiSelect) multiSelect.click(selectionKey, event, onOpen); else onOpen?.(); }}
       onDragStart={(e) => {
-        if (!isStartChip) {
+        if (!canDrag) {
           e.preventDefault();
           return;
         }
         onDragStart?.();
+        multiSelect?.beginDrag(selectionKey, undefined, job.day_index);
         if (e.dataTransfer) {
           e.dataTransfer.effectAllowed = "move";
           e.dataTransfer.setData("text/plain", job.booking_id);
         }
       }}
       onDragEnd={() => onDragEnd?.()}
-      className={`relative w-full text-left text-[11px] leading-tight rounded border ${compact ? "px-1 py-0.5" : "px-1.5 py-1"} ${isStartChip ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} transition-opacity transition-colors ${isCancelled ? cancelledChipColor() : colorClass} ${isConflict ? "ring-2 ring-amber-400 ring-offset-0" : ""} ${isDragging ? "opacity-40" : ""} ${dimmed ? "opacity-20" : ""}`}
+      className={`relative w-full text-left text-[11px] leading-tight rounded border ${compact ? "px-1 py-0.5" : "px-1.5 py-1"} ${canDrag ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} transition-opacity transition-colors ${isCancelled ? cancelledChipColor() : colorClass} ${isConflict ? "ring-2 ring-amber-400 ring-offset-0" : ""} ${isDragging || groupDragging ? "opacity-40" : ""} ${dimmed ? "opacity-20" : ""} ${selected ? "outline outline-2 outline-blue-600 outline-offset-1" : ""}`}
       data-testid={`chip-job-${job.booking_id}`}
     >
       {syncPending && (
@@ -1078,7 +1138,7 @@ function JobChip({
       {!compact && job.notes && (
         <div className="font-bold opacity-70 whitespace-normal break-words">{job.notes}</div>
       )}
-      {!compact && localNote && (
+      {localNote && (
         <ChipNotes notes={localNote} className="opacity-75 truncate border-t border-current/20 mt-0.5 pt-0.5 italic" />
       )}
     </button>
@@ -1175,38 +1235,18 @@ function JobChip({
 
 // ── Utilization helpers ───────────────────────────────────────────────────────
 
-function utilColors(pct: number) {
+export function utilColors(pct: number) {
   if (pct > 100) return { bar: "bg-red-500", text: "text-red-700", bg: "bg-red-50" };
   if (pct >= 80) return { bar: "bg-amber-500", text: "text-amber-700", bg: "bg-amber-50" };
   return { bar: "bg-emerald-500", text: "text-emerald-700", bg: "bg-emerald-50" };
 }
 
-function fmtUtilHours(minutes: number): string {
+export function fmtUtilHours(minutes: number): string {
   const h = Math.floor(minutes / 60);
   const m = Math.round(minutes % 60);
   if (h && m) return `${h}h ${m}m`;
   if (h) return `${h}h`;
   return `${m}m`;
-}
-
-// Quote a single CSV cell, escaping embedded quotes and wrapping when the value
-// contains a comma, quote, or newline (RFC 4180).
-function csvCell(value: string | number): string {
-  const s = String(value);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
-// Trigger a client-side download of CSV text as a file.
-function downloadCsv(filename: string, csv: string): void {
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
 }
 
 // Shared hover readout for the capacity badges. The badges only have room for a
@@ -1386,7 +1426,7 @@ function CapacityBadge({
 // Lets a dispatcher gauge how loaded a whole region is at a glance (e.g.
 // "312 of 480h booked · 12 techs") with the same green/amber/red tinting used on
 // the per-tech CapacityBadge. Shown in each region header across all views.
-function RegionCapacityBadge({
+export function RegionCapacityBadge({
   utilizedMinutes,
   capacityMinutes,
   techCount,
@@ -1631,8 +1671,7 @@ export default function ScheduleBoard() {
   // Derive once; all write-gating in this component flows from this flag.
   const isEditor = user?.role === "editor";
 
-  const [view, setView] = useState<ViewMode>("week");
-  const [start, setStart] = useState<string>(() => startOfWeekISO(new Date()));
+  const { view, setView, start, setStart } = useSchedulePeriod();
   const [selectedRegions, setSelectedRegions] = useState<Set<string> | null>(null);
   const [selectedTechIds, setSelectedTechIds] = useState<Set<string> | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -1641,7 +1680,6 @@ export default function ScheduleBoard() {
   // Estimated duration carried into the dialog when scheduling a new booking for
   // an unscheduled job, so the dialog can auto-fill the end time.
   const [editingDuration, setEditingDuration] = useState<number | null>(null);
-  const [utilRegions, setUtilRegions] = useState<Set<string> | null>(null); // null = all
   // Calendar and Week view weekend visibility. Default off — both views show
   // Mon–Fri only; when true, Saturday and Sunday columns are included.
   const [showWeekends, setShowWeekends] = useState(false);
@@ -1650,6 +1688,9 @@ export default function ScheduleBoard() {
   const [groupBy, setGroupBy] = useState<GroupByMode>("tech-region");
   // When non-null, the board shows the stacked-weeks calendar for just this technician.
   const [focusedTechId, setFocusedTechId] = useState<string | null>(null);
+  // Combined view of every region's Unassigned queue. Ignores technician
+  // focus/filters and region filters; grouping is locked to tech-region.
+  const [showUnassignedOnly, setShowUnassignedOnly] = useState(false);
   const [showCalendarReport, setShowCalendarReport] = useState(false);
 
   // Travel Time / PTO block being added (or null when dialog is closed).
@@ -1810,6 +1851,7 @@ export default function ScheduleBoard() {
     orderKey: string,
     chipKey: string,
   ) => {
+    if (multiMove.groupDrag.current) return;
     if (dragSourceCellRef.current !== orderKey) return; // cross-cell drag → cell handles it
     const dragged = draggedChipKey();
     if (!dragged || dragged === chipKey) return;
@@ -1832,6 +1874,7 @@ export default function ScheduleBoard() {
     chipKey: string,
     orderedKeys: string[],
   ) => {
+    if (multiMove.groupDrag.current) return;
     if (dragSourceCellRef.current !== orderKey) return;
     const dragged = draggedChipKey();
     if (!dragged || dragged === chipKey) return;
@@ -1875,6 +1918,7 @@ export default function ScheduleBoard() {
   });
 
   const endDrag = () => {
+    multiMove.endDrag();
     dragJobRef.current = null;
     dragBlockRef.current = null;
     dragPlaceholderRef.current = null;
@@ -1894,6 +1938,18 @@ export default function ScheduleBoard() {
     targetDayIndex: number,
     targetTechName?: string | null,
   ) => {
+    if (multiMove.drop(targetTechId, addDaysISO(rangeStart, targetDayIndex))) {
+      endDrag();
+      return;
+    }
+    if (isUnassignedKey(targetTechId)) {
+      const hadBooking = !!dragJobRef.current;
+      endDrag();
+      if (hadBooking) {
+        toast({ title: "Cannot move into Unassigned", description: BOOKING_INTO_UNASSIGNED_MESSAGE, variant: "destructive" });
+      }
+      return;
+    }
     const dragged = dragJobRef.current;
     // Compute the conflict cue before endDrag() clears the drag ref.
     const conflict = dropWouldConflict(targetTechId, targetDayIndex);
@@ -1949,8 +2005,9 @@ export default function ScheduleBoard() {
   // either via explicit click-to-focus or checkbox narrowed to exactly 1 tech.
   // Declared here (before apiView and dayCount) because both depend on it.
   const isSingleTechFocused =
-    focusedTechId !== null ||
-    (view === "tech" && selectedTechIds !== null && selectedTechIds.size === 1);
+    !showUnassignedOnly &&
+    (focusedTechId !== null ||
+    (view === "tech" && selectedTechIds !== null && selectedTechIds.size === 1));
 
   // Tech view uses "stacked" (12 weeks) when focused on a single tech, "month" otherwise.
   const apiView: "week" | "month" | "stacked" =
@@ -1959,13 +2016,6 @@ export default function ScheduleBoard() {
     start,
     view: apiView,
     ...(groupBy === "service-location" ? { groupBy: "service-location" } : {}),
-  });
-  const { data: ingestionStatus, error: ingestionStatusError } = useGetWbIngestionStatus({
-    query: {
-      queryKey: getGetWbIngestionStatusQueryKey(),
-      refetchInterval: 20_000,
-      refetchOnWindowFocus: true,
-    },
   });
   const { data: unscheduledData } = useGetWbUnscheduledJobs();
   const unscheduledJobs = unscheduledData?.jobs ?? [];
@@ -2008,16 +2058,19 @@ export default function ScheduleBoard() {
     () => addDaysISO(rangeStartForBlocks, data?.day_count ?? 7),
     [rangeStartForBlocks, data?.day_count],
   );
-  const { data: blocksData, refetch: refetchBlocks } = useListWbScheduleBlocks({
+  const { data: blocksData } = useListWbScheduleBlocks({
     start_date: rangeStartForBlocks,
     end_date: endDateForBlocks,
   });
-  const blocks: ScheduleBlock[] = blocksData ?? [];
+  const blocks = useMemo(() => (blocksData ?? []).filter(isDatedScheduleBlock), [blocksData]);
+  // The all-dates backlog participates in the same selection catalogue as
+  // calendar entries, but must not be rendered in dated cells until assigned.
+  const { data: unscheduledCustomBlocks } = useListWbScheduleBlocks({ scope: "unscheduled-custom" });
 
   const deleteBlockMutation = useDeleteWbScheduleBlock({
     mutation: {
       onSuccess: () => {
-        void refetchBlocks();
+        void queryClient.invalidateQueries({ queryKey: getListWbScheduleBlocksQueryKey() });
         toast({ title: "Block removed" });
       },
       onError: () => {
@@ -2029,7 +2082,9 @@ export default function ScheduleBoard() {
   const dragBlockMutation = useUpdateWbScheduleBlock({
     mutation: {
       onSuccess: () => {
-        void refetchBlocks();
+        // A move out of the backlog affects both its all-dates query and the
+        // destination calendar query, including other cached date windows.
+        void queryClient.invalidateQueries({ queryKey: getListWbScheduleBlocksQueryKey() });
       },
       onError: (err) => {
         toast({
@@ -2054,10 +2109,29 @@ export default function ScheduleBoard() {
   // time-of-day, shifting its dates by the day delta and reassigning the tech;
   // "resize" makes the target day the block's new end day (same end time-of-day).
   const handleBlockDropOnCell = (targetTechId: string, targetDateIso: string) => {
+    if (multiMove.drop(targetTechId, targetDateIso)) {
+      endDrag();
+      return;
+    }
     const dragged = dragBlockRef.current;
     endDrag();
     if (!dragged) return;
     const { block, mode } = dragged;
+    if (!isDatedScheduleBlock(block)) {
+      if (mode !== "move" || !customJobRegionId(block.technician_id)) return;
+      const startTime = new Date(defaultUnscheduledStart(targetDateIso));
+      let endTime: string;
+      try { endTime = customJobEndTime(startTime.toISOString(), block.duration_days); }
+      catch (error) {
+        toast({ title: "Could not schedule Custom job", description: error instanceof Error ? error.message : "Check the job duration.", variant: "destructive" });
+        return;
+      }
+      dragBlockMutation.mutate({
+        id: block.id,
+        data: { technician_id: targetTechId, start_time: startTime.toISOString(), end_time: endTime },
+      }, { onSuccess: () => toast({ title: "Custom job scheduled", description: `Added at 8am for ${block.duration_days != null ? customJobDurationLabel(block.duration_days) : "one hour"}. Click the block to adjust its times.` }) });
+      return;
+    }
 
     if (mode === "move") {
       const delta = dayDelta(block.start_time.slice(0, 10), targetDateIso);
@@ -2123,12 +2197,15 @@ export default function ScheduleBoard() {
     start_date: rangeStartForBlocks,
     end_date: endDateForBlocks,
   });
-  const placeholderJobs: PlaceholderJob[] = placeholderJobsData ?? [];
+  const placeholderJobs = (placeholderJobsData ?? []).filter(isDatedPotentialJob);
+  const { data: unscheduledPotentialJobs } = useListWbPlaceholderJobs({ scope: "unscheduled-custom" });
 
   const deletePlaceholderMutation = useDeleteWbPlaceholderJob({
     mutation: {
       onSuccess: () => {
         void refetchPlaceholderJobs();
+        void queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+        void queryClient.invalidateQueries({ queryKey: getGetWbResourceUtilizationQueryKey() });
         toast({ title: "Placeholder job removed" });
       },
       onError: () => {
@@ -2141,6 +2218,8 @@ export default function ScheduleBoard() {
     mutation: {
       onSuccess: () => {
         void refetchPlaceholderJobs();
+        void queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+        void queryClient.invalidateQueries({ queryKey: getGetWbResourceUtilizationQueryKey() });
       },
       onError: (err) => {
         toast({
@@ -2157,11 +2236,28 @@ export default function ScheduleBoard() {
   // shifting its dates by the day delta and reassigning the tech; "resize"
   // makes the target day the job's new end day (same end time-of-day).
   const handlePlaceholderDropOnCell = (targetTechId: string, targetDateIso: string) => {
+    if (multiMove.drop(targetTechId, targetDateIso)) {
+      endDrag();
+      return;
+    }
     const dragged = dragPlaceholderRef.current;
     endDrag();
     if (!dragged) return;
     const { job, mode } = dragged;
 
+    if (!isDatedPotentialJob(job)) {
+      if (mode !== "move") return;
+      try {
+        const start = new Date(`${targetDateIso}T08:00:00`).toISOString();
+        dragPlaceholderMutation.mutate({
+          id: job.id,
+          data: { technician_id: targetTechId, start_time: start, end_time: customJobEndTime(start, job.duration_days) },
+        }, { onSuccess: () => toast({ title: "Potential Job scheduled" }) });
+      } catch (error) {
+        toast({ title: "Could not schedule Potential Job", description: error instanceof Error ? error.message : "Check the duration.", variant: "destructive" });
+      }
+      return;
+    }
     if (mode === "move") {
       const delta = dayDelta(job.start_time.slice(0, 10), targetDateIso);
       const techChanged = targetTechId !== job.technician_id;
@@ -2201,7 +2297,7 @@ export default function ScheduleBoard() {
   };
 
   const placeholderJobsByTechAndDate = useMemo(() => {
-    const map = new Map<string, PlaceholderJob[]>();
+    const map = new Map<string, DatedPotentialJob[]>();
     for (const job of placeholderJobs) {
       const startDate = job.start_time.slice(0, 10);
       const endDate = effectiveEndDay(job.end_time);
@@ -2224,7 +2320,7 @@ export default function ScheduleBoard() {
 
   // Resource utilization — shares start date + view with the board
   const utilView = view === "week" ? "week" : "month";
-  const { data: utilData, isLoading: utilLoading } = useGetWbResourceUtilization({
+  const { data: utilData } = useGetWbResourceUtilization({
     start,
     view: utilView,
   });
@@ -2267,24 +2363,63 @@ export default function ScheduleBoard() {
   // technicians with no jobs in the current range, so coordinators can see
   // capacity at a glance without an extra toggle.
   const allRegions = useMemo(() => data?.regions ?? [], [data]);
-  const allPotentialJobTechnicians = useMemo(() => {
-    const technicians = new Map<string, { id: string; name: string; region: string }>();
-    const rosterRegions =
-      utilData?.regions && utilData.regions.length > 0 ? utilData.regions : allRegions;
-    for (const region of rosterRegions) {
-      for (const technician of region.technicians ?? []) {
-        if (!technician.technician_id || technicians.has(technician.technician_id)) continue;
-        technicians.set(technician.technician_id, {
-          id: technician.technician_id,
-          name: technician.resource_name ?? "Unassigned",
-          region: region.region,
+  const unscheduledRegionOptions = useMemo(() => customJobRegions(allRegions), [allRegions]);
+  // Every locally-added entry picker must use the calendar's eligible resources.
+  // Utilization intentionally has a broader roster, including disabled users and
+  // resources not displayed on the schedule assistant; never use it as fallback.
+  // Keep all eligible regions available for Potential Job cross-region moves.
+  const allPotentialJobTechnicians = useMemo(
+    () => visibleCalendarTechnicians(allRegions, null).sort(
+      (a, b) => a.name.localeCompare(b.name) || a.region.localeCompare(b.region),
+    ),
+    [allRegions],
+  );
+  const multiMoveCatalogue = useMemo(
+    () => calendarMoveItems(allRegions, [...blocks, ...(unscheduledCustomBlocks ?? [])], [...placeholderJobs, ...(unscheduledPotentialJobs ?? [])]),
+    [allRegions, blocks, unscheduledCustomBlocks, placeholderJobs, unscheduledPotentialJobs],
+  );
+  const multiMove = useCalendarMultiMove({
+    items: multiMoveCatalogue,
+    isEditor,
+    userId: user?.entraOid,
+    rangeStart,
+    onBookingSaved: handleSaveSuccess,
+  });
+  const unscheduleBlocks = useUnscheduleCustomBlocks({
+    canEdit: isEditor,
+    disabled: multiMove.busy || dragBlockMutation.isPending || dragPlaceholderMutation.isPending,
+    regions: allRegions,
+    groupBy,
+    rangeStart,
+    getDragged: () => {
+      const group = multiMove.groupDrag.current;
+      if (group) {
+        if (group.items.some(item => item.kind === "booking")) {
+          throw new Error("Select only Potential Jobs or Custom blocks. Dynamics bookings cannot be moved here.");
+        }
+        return group.items.map(item => {
+          if (item.kind === "potential") {
+            const job = [...placeholderJobs, ...(unscheduledPotentialJobs ?? [])].find(candidate => candidate.id === item.id);
+            if (!job) throw new Error("A selected Potential Job is no longer available. Refresh and try again.");
+            return potentialJobDetails(job);
+          }
+          const block = [...blocks, ...(unscheduledCustomBlocks ?? [])].find(candidate => candidate.id === item.id);
+          if (!block) throw new Error("A selected block is no longer available. Refresh the calendar and try again.");
+          return block;
         });
       }
-    }
-    return [...technicians.values()].sort(
-      (a, b) => a.name.localeCompare(b.name) || a.region.localeCompare(b.region),
-    );
-  }, [allRegions, utilData]);
+      const potential = dragPlaceholderRef.current;
+      if (potential) {
+        if (potential.mode !== "move") throw new Error("Drag a Potential Job, not its resize handle.");
+        return [potentialJobDetails(potential.job)];
+      }
+      const dragged = dragBlockRef.current;
+      if (!dragged || dragged.mode !== "move") throw new Error("Drag a Custom block, not its resize handle.");
+      return [dragged.block];
+    },
+    endDrag,
+    onSaved: keys => multiMove.removeSelected(keys),
+  });
   const coordinatorPotentialJobRegions = useMemo(
     () =>
       new Set(
@@ -2294,8 +2429,11 @@ export default function ScheduleBoard() {
       ),
     [data?.coordinator_default?.region_names],
   );
-  const potentialJobTechniciansFor = (technicianId: string) => {
-    const selectedTechnician = allPotentialJobTechnicians.find(
+  const potentialJobTechniciansFor = (
+    technicianId: string,
+    roster = allPotentialJobTechnicians,
+  ) => {
+    const selectedTechnician = roster.find(
       (technician) => technician.id === technicianId,
     );
     const preferredRegions =
@@ -2306,7 +2444,7 @@ export default function ScheduleBoard() {
               ? [selectedTechnician.region.trim().toLocaleUpperCase()]
               : [],
           );
-    return [...allPotentialJobTechnicians].sort((a, b) => {
+    return [...roster].sort((a, b) => {
       const aRegion = a.region.trim().toLocaleUpperCase();
       const bRegion = b.region.trim().toLocaleUpperCase();
       const aPreferredRegion = preferredRegions.has(aRegion);
@@ -2394,6 +2532,21 @@ export default function ScheduleBoard() {
     },
     [allRegions, selectedRegions],
   );
+
+  // Render-only rows: real technicians plus each region's Unassigned lane at the
+  // bottom. Never feed these into rosters, reports, utilization or exports.
+  const laneRegions = useMemo(() => {
+    if (groupBy !== "tech-region") return regions;
+    if (showUnassignedOnly) return [aggregatedUnassignedGroup(allRegions)];
+    return withUnassignedLanes(regions);
+  }, [groupBy, showUnassignedOnly, regions, allRegions]);
+  // Explicit regional queue destinations for pickers (requires canonical tech-region data).
+  const queueDestinations = useMemo(
+    () => (groupBy === "tech-region" ? unassignedDestinations(allRegions) : []),
+    [groupBy, allRegions],
+  );
+  const queueLabelFor = (technicianId: string, regionName: string, fallback: string) =>
+    isUnassignedKey(technicianId) ? `Unassigned (${regionBadgeLabel(regionName)})` : fallback;
 
   // Service Location rows contain only jobs performed in that location. Keep a
   // cross-location lookup so each day cell can still show when the technician
@@ -2648,6 +2801,8 @@ export default function ScheduleBoard() {
   // booking's time-of-day, so we compare its time window against the target
   // cell's bookings. Returns false for no-op drops and when nothing is dragging.
   const dropWouldConflict = (targetTechId: string, targetDayIndex: number): boolean => {
+    // Group moves permit overlaps; retain the existing cue for single jobs.
+    if (multiMove.groupDrag.current) return false;
     const dragged = dragJobRef.current;
     if (!dragged) return false;
     const { job, sourceTechId } = dragged;
@@ -2733,6 +2888,7 @@ export default function ScheduleBoard() {
 
   // Enter the single-tech stacked-weeks view for a specific technician.
   const focusTech = (techId: string) => {
+    if (isUnassignedKey(techId)) return;
     setFocusedTechId(techId);
     if (view !== "tech") {
       // Always anchor to the Monday of the first week of the current month so
@@ -2832,11 +2988,22 @@ export default function ScheduleBoard() {
 
   // Show the stacked-weeks layout when exactly 1 tech is focused explicitly (clicking their
   // name in the swimlane) OR when in tech view with exactly 1 tech checked in the picker.
-  const effectiveFocusedTechId: string | null =
-    focusedTechId ??
-    (view === "tech" && selectedTechIds !== null && selectedTechIds.size === 1
-      ? [...selectedTechIds][0]
-      : null);
+  const effectiveFocusedTechId: string | null = showUnassignedOnly
+    ? null
+    : focusedTechId ??
+      (view === "tech" && selectedTechIds !== null && selectedTechIds.size === 1
+        ? [...selectedTechIds][0]
+        : null);
+
+  // Exactly the calendar's visible roster, not the unfiltered API response.
+  const scheduleBlockTechnicians = useMemo(
+    () => visibleCalendarTechnicians(
+      showUnassignedOnly ? allRegions : regions,
+      showUnassignedOnly ? null : selectedTechIds,
+      view === "tech" ? effectiveFocusedTechId : null,
+    ),
+    [regions, allRegions, showUnassignedOnly, selectedTechIds, view, effectiveFocusedTechId],
+  );
 
   const focusedTechData = useMemo(() => {
     if (!effectiveFocusedTechId) return null;
@@ -2957,13 +3124,39 @@ export default function ScheduleBoard() {
   const minTechCalWidth = 160 + weekdayHeaders.length * 140;
 
   return (
-    <div className="space-y-5">
+    <CalendarSelectionContext.Provider value={{
+      ...multiMove.controller,
+      busy: multiMove.busy || unscheduleBlocks.busy,
+      click: (...args) => { if (!unscheduleBlocks.busy) multiMove.controller.click(...args); },
+      beginDrag: (...args) => { if (!unscheduleBlocks.busy) multiMove.controller.beginDrag(...args); },
+    }}>
+    <div className={`flex min-w-0 flex-col gap-4${isEditor && multiMove.selectedItems.length > 0 ? " pb-40" : ""}`}>
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Schedule Board</h1>
-        <p className="text-sm text-muted-foreground mt-0.5">
-          Live from the d365crm database, grouped by region and technician. Click a job tile to edit, or drag it to another day or technician to reschedule.
-        </p>
       </div>
+      {isEditor && multiMove.selectedItems.length > 0 && (
+        <div className="fixed bottom-5 left-4 right-16 mx-auto max-w-2xl z-40 rounded-md border border-blue-300 bg-blue-50 p-3 shadow-sm print:hidden" data-testid="calendar-selection-toolbar">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div role="status" aria-live="polite" className="text-sm font-semibold text-blue-950">
+              {multiMove.busy
+                ? multiMove.completed
+                  ? `Moving ${multiMove.completed} / ${multiMove.selectedItems.length}…`
+                  : "Moving selected items…"
+                : `${multiMove.selectedItems.length} selected`}
+              <span className="font-normal text-xs block">Durations and spacing stay unchanged.</span>
+            </div>
+            <div className="flex gap-2">
+              <Button onClick={() => multiMove.open()} disabled={multiMove.busy || unscheduleBlocks.busy}>Move selected</Button>
+              <Button variant="outline" onClick={multiMove.clear} disabled={multiMove.busy || unscheduleBlocks.busy}>Clear selection</Button>
+            </div>
+          </div>
+          {!multiMove.dialog && multiMove.errors.length > 0 && (
+            <div role="alert" className="mt-2 text-sm text-destructive space-y-1 max-h-32 overflow-y-auto">
+              {multiMove.errors.map((error, index) => <p key={index}>{error}</p>)}
+            </div>
+          )}
+        </div>
+      )}
       {/* Controls */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2">
@@ -3084,11 +3277,14 @@ export default function ScheduleBoard() {
           >
             <button
               type="button"
-              aria-pressed={groupBy === "tech-region"}
-              onClick={() => setGroupBy("tech-region")}
+              aria-pressed={groupBy === "tech-region" && !showUnassignedOnly}
+              onClick={() => {
+                setShowUnassignedOnly(false);
+                setGroupBy("tech-region");
+              }}
               data-testid="btn-group-tech-region"
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium transition-colors ${
-                groupBy === "tech-region"
+                groupBy === "tech-region" && !showUnassignedOnly
                   ? "bg-primary text-primary-foreground"
                   : "text-foreground hover:bg-accent"
               }`}
@@ -3098,8 +3294,11 @@ export default function ScheduleBoard() {
             </button>
             <button
               type="button"
-              aria-pressed={groupBy === "service-location"}
-              onClick={() => setGroupBy("service-location")}
+              aria-pressed={groupBy === "service-location" && !showUnassignedOnly}
+              onClick={() => {
+                setShowUnassignedOnly(false);
+                setGroupBy("service-location");
+              }}
               data-testid="btn-group-service-location"
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border-l-2 border-foreground/30 transition-colors ${
                 groupBy === "service-location"
@@ -3110,7 +3309,24 @@ export default function ScheduleBoard() {
               <MapPin className="h-3.5 w-3.5" />
               By Service Location
             </button>
+            {/* Frontend-only grouping: uses canonical tech-region data, never sent as API groupBy. */}
+            <button
+              type="button"
+              aria-pressed={showUnassignedOnly}
+              onClick={() => {
+                setGroupBy("tech-region");
+                setShowUnassignedOnly(true);
+              }}
+              data-testid="btn-group-unassigned"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border-l-2 border-foreground/30 transition-colors ${
+                showUnassignedOnly ? "bg-primary text-primary-foreground" : "text-foreground hover:bg-accent"
+              }`}
+            >
+              <Inbox className="h-3.5 w-3.5" />
+              All Unassigned
+            </button>
           </div>
+
           {isEditor && !isLoading && data && calendarReportTechs.length > 0 && (
             <Button
               variant="outline"
@@ -3127,9 +3343,10 @@ export default function ScheduleBoard() {
       </div>
 
       {/* Region filter + capacity-planning toggle */}
+      <div className="flex flex-col gap-4">
       {!isLoading && data && (
-        <div className="flex items-center gap-2 flex-wrap" data-testid="region-filter">
-          {allRegions.length > 0 && (
+        <div className="flex items-center gap-x-3 gap-y-2 flex-wrap py-1" data-testid="region-filter">
+          {allRegions.length > 0 && !showUnassignedOnly && (
             <>
           <span className="text-xs font-bold uppercase tracking-wide text-foreground mr-1">
             Filter regions:
@@ -3208,9 +3425,9 @@ export default function ScheduleBoard() {
       )}
 
       {/* Tech filter (multi-select) — available in both Week and Calendar views */}
-      {!isLoading && allTechs.length > 0 && (
-        <div className="flex items-start gap-2 flex-wrap print:hidden" data-testid="tech-filter">
-          <span className="text-xs font-bold uppercase tracking-wide text-foreground mr-1 pt-1.5">
+      {!isLoading && allTechs.length > 0 && !showUnassignedOnly && (
+        <div className="flex items-center gap-x-3 gap-y-2 flex-wrap py-1 print:hidden" data-testid="tech-filter">
+          <span className="text-xs font-bold uppercase tracking-wide text-foreground mr-1">
             Technicians:
           </span>
           {allTechs.map((t) => {
@@ -3234,7 +3451,7 @@ export default function ScheduleBoard() {
               </button>
             );
           })}
-          <div className="ml-1 flex gap-1 pt-0.5">
+          <div className="ml-1 flex items-center gap-1">
             <button
               type="button"
               onClick={selectAllTechs}
@@ -3255,6 +3472,7 @@ export default function ScheduleBoard() {
           </div>
         </div>
       )}
+      </div>
 
       {/* Work Order Search */}
       {!isLoading && data && (
@@ -3372,14 +3590,6 @@ export default function ScheduleBoard() {
         </div>
       )}
 
-      {(ingestionStatusError || (ingestionStatus && !ingestionStatus.healthy)) && (
-        <div className="mb-3 rounded border border-amber-500 bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">
-          {ingestionStatus?.enabled
-            ? "CRM updates are delayed. The calendar may not yet show the latest booking changes."
-            : "CRM live sync is unavailable. The calendar may not show the latest booking changes."}
-        </div>
-      )}
-
       {isLoading && (
         <div className="space-y-4">
           {[...Array(3)].map((_, i) => (
@@ -3395,7 +3605,7 @@ export default function ScheduleBoard() {
         </div>
       )}
 
-      {view !== "tech" && !isLoading && !error && regions.length === 0 && (
+      {view !== "tech" && !isLoading && !error && laneRegions.length === 0 && (
         <div className="text-center py-20 text-muted-foreground" data-testid="empty-schedule">
           <CalendarClock className="mx-auto h-12 w-12 mb-4 opacity-30" />
           <p className="text-lg font-medium">No regions configured.</p>
@@ -3899,19 +4109,22 @@ export default function ScheduleBoard() {
       )}
 
       {/* Calendar view — one row per technician, weekday columns (weekends optional), grouped by region */}
-      {view === "tech" && !isLoading && !error && techsToPrint.length > 0 && effectiveFocusedTechId === null && (
+      {view === "tech" && !isLoading && !error && (techsToPrint.length > 0 || groupBy === "tech-region") && effectiveFocusedTechId === null && (
         <div data-testid="tech-view" className="space-y-6">
-          {regions.map((rg) => {
+          {laneRegions.map((rg) => {
+            // Technician filters never hide the regional Unassigned lane.
             const techsInRegion = rg.technicians.filter(
-              (t) => selectedTechIds === null || selectedTechIds.has(t.technician_id),
+              (t) => isUnassignedKey(t.technician_id) || isCalendarTechnicianVisible(t.technician_id, selectedTechIds),
             );
             if (techsInRegion.length === 0) return null;
-            const regionJobCount = techsInRegion.reduce((s, t) => s + distinctJobCount(t.jobs), 0);
-            const regionUtilMinutes = techsInRegion.reduce(
+            const realTechsInRegion = techsInRegion.filter((t) => !isUnassignedKey(t.technician_id));
+            const isAggregate = rg.regionid_id === ALL_UNASSIGNED_GROUP_ID;
+            const regionJobCount = realTechsInRegion.reduce((s, t) => s + distinctJobCount(t.jobs), 0);
+            const regionUtilMinutes = realTechsInRegion.reduce(
               (s, t) => s + techTotalUtilMinutes(t.technician_id),
               0,
             );
-            const regionCapMinutes = techsInRegion.reduce(
+            const regionCapMinutes = realTechsInRegion.reduce(
               (s, t) => s + idleCapMinutes(t.technician_id),
               0,
             );
@@ -3937,16 +4150,18 @@ export default function ScheduleBoard() {
                       {rg.company}
                     </span>
                   )}
-                  <Badge variant="outline" className="text-xs">
-                    {techsInRegion.length} tech{techsInRegion.length !== 1 ? "s" : ""} · {regionJobCount} job
-                    {regionJobCount !== 1 ? "s" : ""}
-                  </Badge>
-                  {groupBy !== "service-location" && (
+                  {!isAggregate && (
+                    <Badge variant="outline" className="text-xs">
+                      {realTechsInRegion.length} tech{realTechsInRegion.length !== 1 ? "s" : ""} · {regionJobCount} job
+                      {regionJobCount !== 1 ? "s" : ""}
+                    </Badge>
+                  )}
+                  {groupBy !== "service-location" && !isAggregate && (
                     <div className="ml-auto">
                       <RegionCapacityBadge
                         utilizedMinutes={regionUtilMinutes}
                         capacityMinutes={regionCapMinutes}
-                        techCount={techsInRegion.length}
+                        techCount={realTechsInRegion.length}
                         colorClass={regionPaletteEntry(rg.region).chip}
                       />
                     </div>
@@ -3976,7 +4191,8 @@ export default function ScheduleBoard() {
 
                     {/* One row per technician */}
                     {techsInRegion.map((tech) => {
-                      const palette = regionPaletteEntry(rg.region);
+                      const rowRegion = laneRegionName(tech, rg.region);
+                      const palette = regionPaletteEntry(rowRegion);
                       const jobsByWeekday = weekdayHeaders.map(({ dayIdx }) => {
                         const jobs = (tech.jobs as ScheduleJob[]).filter(
                           (j) => j.day_index === dayIdx,
@@ -3993,7 +4209,7 @@ export default function ScheduleBoard() {
                       return (
                         <div
                           key={tech.technician_id}
-                          className="grid border-b border-foreground/20 last:border-b-0 hover:bg-accent/10"
+                          className={`grid border-b border-foreground/20 last:border-b-0 hover:bg-accent/10 ${isUnassignedKey(tech.technician_id) ? "min-h-[88px] border-t-2 border-dashed border-t-foreground/40 bg-muted/50" : ""}`}
                           style={{ gridTemplateColumns: techCalColTemplate }}
                           data-testid={`row-tech-${tech.technician_id}`}
                         >
@@ -4006,7 +4222,11 @@ export default function ScheduleBoard() {
                               <div className="text-xs font-semibold text-foreground leading-tight truncate">
                                 {tech.resource_name ?? "Unassigned"}
                               </div>
-                              {(() => {
+                              {isUnassignedKey(tech.technician_id) ? (
+                                <UnassignedLaneSummary
+                                  regionName={rowRegion}
+                                />
+                              ) : (() => {
                                 const blkMins = techBlockMinutes(tech.technician_id);
                                 // utilized_minutes from the API already includes potential-job
                                 // minutes; split them out for display only.
@@ -4109,13 +4329,13 @@ export default function ScheduleBoard() {
                                   <BlockChip
                                     block={blk}
                                     dayIso={dh.iso}
-                                    onEdit={isEditor ? () => setEditingBlock({ block: blk, technicianName: tech.resource_name ?? "Unknown", regionName: rg.region }) : undefined}
+                                    onEdit={isEditor ? () => setEditingBlock({ block: blk, technicianName: tech.resource_name ?? "Unknown", regionName: rowRegion }) : undefined}
                                     onDelete={isEditor ? () => deleteBlockMutation.mutate({ id: blk.id }) : undefined}
                                     onDragStart={isEditor ? () => startBlockDrag(blk, "move") : undefined}
                                     onResizeStart={isEditor ? () => startBlockDrag(blk, "resize") : undefined}
                                     onDragEnd={endDrag}
                                     isDragging={draggingBlockId === blk.id}
-                                    regionName={rg.region}
+                                    regionName={rowRegion}
                                   />
                                 ),
                               })),
@@ -4126,13 +4346,13 @@ export default function ScheduleBoard() {
                                     job={phj}
                                     dayIso={dh.iso}
                                     technicianId={tech.technician_id}
-                                    onEdit={isEditor ? () => setEditingPlaceholder({ job: phj, technicianName: tech.resource_name ?? "Unknown", regionName: rg.region }) : undefined}
+                                    onEdit={isEditor ? () => setEditingPlaceholder({ job: phj, technicianName: tech.resource_name ?? "Unknown", regionName: rowRegion }) : undefined}
                                     onDelete={isEditor ? () => deletePlaceholderMutation.mutate({ id: phj.id }) : undefined}
                                     onDragStart={isEditor ? () => startPlaceholderDrag(phj, "move") : undefined}
                                     onResizeStart={isEditor ? () => startPlaceholderDrag(phj, "resize") : undefined}
                                     onDragEnd={endDrag}
                                     isDragging={draggingPlaceholderId === phj.id}
-                                    regionName={rg.region}
+                                    regionName={rowRegion}
                                     hasScheduledJobAtServiceLocation={potentialJobHasScheduledMatch(phj, dh.iso)}
                                     dimmed={!!activeSearch && !placeholderJobMatchesSearch(phj, activeSearch, tech.resource_name)}
                                   />
@@ -4153,7 +4373,7 @@ export default function ScheduleBoard() {
                                           technicianId: tech.technician_id,
                                           technicianName: tech.resource_name ?? "Unknown",
                                           date: dh.iso,
-                                          regionName: rg.region,
+                                          regionName: rowRegion,
                                         })
                                     : undefined
                                 }
@@ -4217,7 +4437,7 @@ export default function ScheduleBoard() {
                                       technicianId: tech.technician_id,
                                       technicianName: tech.resource_name ?? "Unknown",
                                       date: dh.iso,
-                                      regionName: rg.region,
+                                      regionName: rowRegion,
                                     });
                                   }}
                                 >
@@ -4242,7 +4462,7 @@ export default function ScheduleBoard() {
         </div>
       )}
 
-      {view === "tech" && !isLoading && !error && techsToPrint.length === 0 && (
+      {view === "tech" && !isLoading && !error && techsToPrint.length === 0 && groupBy !== "tech-region" && (
         <div className="text-center py-20 text-muted-foreground" data-testid="empty-tech">
           <User className="mx-auto h-12 w-12 mb-4 opacity-30" />
           <p className="text-lg font-medium">No technicians match the current filters.</p>
@@ -4250,19 +4470,22 @@ export default function ScheduleBoard() {
       )}
 
       {/* Week / Month grid view */}
-      {view !== "tech" && !isLoading && !error && regions.length > 0 && (
+      {view !== "tech" && !isLoading && !error && laneRegions.length > 0 && (
         <div className="space-y-6">
-          {regions.map((rg) => {
+          {laneRegions.map((rg) => {
+            // Technician filters never hide the regional Unassigned lane.
             const techsInRegion = rg.technicians.filter(
-              (t) => selectedTechIds === null || selectedTechIds.has(t.technician_id),
+              (t) => isUnassignedKey(t.technician_id) || isCalendarTechnicianVisible(t.technician_id, selectedTechIds),
             );
             if (techsInRegion.length === 0) return null;
-            const regionJobCount = techsInRegion.reduce((s, t) => s + distinctJobCount(t.jobs), 0);
-            const regionUtilMinutes = techsInRegion.reduce(
+            const realTechsInRegion = techsInRegion.filter((t) => !isUnassignedKey(t.technician_id));
+            const isAggregate = rg.regionid_id === ALL_UNASSIGNED_GROUP_ID;
+            const regionJobCount = realTechsInRegion.reduce((s, t) => s + distinctJobCount(t.jobs), 0);
+            const regionUtilMinutes = realTechsInRegion.reduce(
               (s, t) => s + techTotalUtilMinutes(t.technician_id),
               0,
             );
-            const regionCapMinutes = techsInRegion.reduce(
+            const regionCapMinutes = realTechsInRegion.reduce(
               (s, t) => s + idleCapMinutes(t.technician_id),
               0,
             );
@@ -4288,18 +4511,22 @@ export default function ScheduleBoard() {
                       {rg.company}
                     </span>
                   )}
-                  <Badge className="bg-sidebar-primary/20 text-sidebar-primary-foreground hover:bg-sidebar-primary/20 text-xs border-0">
-                    {techsInRegion.length} techs
-                  </Badge>
-                  <Badge className="bg-sidebar-primary/20 text-sidebar-primary-foreground hover:bg-sidebar-primary/20 text-xs border-0">
-                    {regionJobCount} jobs
-                  </Badge>
-                  {groupBy !== "service-location" && (
+                  {!isAggregate && (
+                    <>
+                      <Badge className="bg-sidebar-primary/20 text-sidebar-primary-foreground hover:bg-sidebar-primary/20 text-xs border-0">
+                        {realTechsInRegion.length} techs
+                      </Badge>
+                      <Badge className="bg-sidebar-primary/20 text-sidebar-primary-foreground hover:bg-sidebar-primary/20 text-xs border-0">
+                        {regionJobCount} jobs
+                      </Badge>
+                    </>
+                  )}
+                  {groupBy !== "service-location" && !isAggregate && (
                     <div className="ml-auto">
                       <RegionCapacityBadge
                         utilizedMinutes={regionUtilMinutes}
                         capacityMinutes={regionCapMinutes}
-                        techCount={techsInRegion.length}
+                        techCount={realTechsInRegion.length}
                         colorClass={regionPaletteEntry(rg.region).chip}
                       />
                     </div>
@@ -4333,7 +4560,8 @@ export default function ScheduleBoard() {
                       </div>
                     )}
                     {techsInRegion.map((tech) => {
-                      const palette = regionPaletteEntry(rg.region);
+                      const rowRegion = laneRegionName(tech, rg.region);
+                      const palette = regionPaletteEntry(rowRegion);
                       const jobsByDay: ScheduleJob[][] = Array.from({ length: dayCount }, () => []);
                       for (const j of tech.jobs as ScheduleJob[]) {
                         const idx = Math.max(0, Math.min(dayCount - 1, j.day_index ?? 0));
@@ -4352,7 +4580,7 @@ export default function ScheduleBoard() {
                       return (
                         <div
                           key={tech.technician_id}
-                          className="grid border-b border-border last:border-b-0 hover:bg-accent/20"
+                          className={`grid border-b border-border last:border-b-0 hover:bg-accent/20 ${isUnassignedKey(tech.technician_id) ? "min-h-[88px] border-t-2 border-dashed border-t-foreground/30 bg-muted/50" : ""}`}
                           style={{ gridTemplateColumns: dayColTemplate }}
                           data-testid={`row-tech-${tech.technician_id}`}
                         >
@@ -4370,7 +4598,11 @@ export default function ScheduleBoard() {
                               >
                                 {tech.resource_name ?? "Unassigned"}
                               </button>
-                              {(() => {
+                              {isUnassignedKey(tech.technician_id) ? (
+                                <UnassignedLaneSummary
+                                  regionName={rowRegion}
+                                />
+                              ) : (() => {
                                 const blkMins = techBlockMinutes(tech.technician_id);
                                 // utilized_minutes from the API already includes potential-job
                                 // minutes; split them out for display only.
@@ -4477,13 +4709,13 @@ export default function ScheduleBoard() {
                                   <BlockChip
                                     block={blk}
                                     dayIso={iso}
-                                    onEdit={isEditor ? () => setEditingBlock({ block: blk, technicianName: tech.resource_name ?? "Unknown", regionName: rg.region }) : undefined}
+                                    onEdit={isEditor ? () => setEditingBlock({ block: blk, technicianName: tech.resource_name ?? "Unknown", regionName: rowRegion }) : undefined}
                                     onDelete={isEditor ? () => deleteBlockMutation.mutate({ id: blk.id }) : undefined}
                                     onDragStart={isEditor ? () => startBlockDrag(blk, "move") : undefined}
                                     onResizeStart={isEditor ? () => startBlockDrag(blk, "resize") : undefined}
                                     onDragEnd={endDrag}
                                     isDragging={draggingBlockId === blk.id}
-                                    regionName={rg.region}
+                                    regionName={rowRegion}
                                   />
                                 ),
                               })),
@@ -4494,13 +4726,13 @@ export default function ScheduleBoard() {
                                     job={phj}
                                     dayIso={iso}
                                     technicianId={tech.technician_id}
-                                    onEdit={isEditor ? () => setEditingPlaceholder({ job: phj, technicianName: tech.resource_name ?? "Unknown", regionName: rg.region }) : undefined}
+                                    onEdit={isEditor ? () => setEditingPlaceholder({ job: phj, technicianName: tech.resource_name ?? "Unknown", regionName: rowRegion }) : undefined}
                                     onDelete={isEditor ? () => deletePlaceholderMutation.mutate({ id: phj.id }) : undefined}
                                     onDragStart={isEditor ? () => startPlaceholderDrag(phj, "move") : undefined}
                                     onResizeStart={isEditor ? () => startPlaceholderDrag(phj, "resize") : undefined}
                                     onDragEnd={endDrag}
                                     isDragging={draggingPlaceholderId === phj.id}
-                                    regionName={rg.region}
+                                    regionName={rowRegion}
                                     hasScheduledJobAtServiceLocation={potentialJobHasScheduledMatch(phj, iso)}
                                     dimmed={!!activeSearch && !placeholderJobMatchesSearch(phj, activeSearch, tech.resource_name)}
                                   />
@@ -4521,7 +4753,7 @@ export default function ScheduleBoard() {
                                           technicianId: tech.technician_id,
                                           technicianName: tech.resource_name ?? "Unknown",
                                           date: iso,
-                                          regionName: rg.region,
+                                          regionName: rowRegion,
                                         })
                                     : undefined
                                 }
@@ -4587,7 +4819,7 @@ export default function ScheduleBoard() {
                                       technicianId: tech.technician_id,
                                       technicianName: tech.resource_name ?? "Unknown",
                                       date: iso,
-                                      regionName: rg.region,
+                                      regionName: rowRegion,
                                     });
                                   }}
                                 >
@@ -4612,6 +4844,8 @@ export default function ScheduleBoard() {
         !isLoading &&
         !error &&
         regions.length > 0 &&
+        !showUnassignedOnly &&
+        groupBy !== "tech-region" &&
         selectedTechIds !== null &&
         regions.every(
           (rg) => rg.technicians.filter((t) => selectedTechIds.has(t.technician_id)).length === 0,
@@ -4622,25 +4856,47 @@ export default function ScheduleBoard() {
           </div>
         )}
 
-      {view !== "tech" && !isLoading && totalJobs === 0 && regions.length > 0 && (
+      {view !== "tech" && !isLoading && totalJobs === 0 && regions.length > 0 && !showUnassignedOnly && (
         <div className="text-center text-sm text-muted-foreground flex items-center justify-center gap-2">
           <Briefcase className="h-4 w-4" />
           No jobs scheduled this {view}. Try a different {view}.
         </div>
       )}
 
-      {/* ── Unscheduled Jobs panel ─────────────────────────────────────── */}
+      {!isLoading && (
+          <UnscheduledCustomJobs
+            regions={unscheduledRegionOptions}
+            selectedRegions={selectedRegions}
+            technicians={scheduleBlockTechnicians}
+            canDrop={isEditor && (dragBlockRef.current?.mode === "move" || dragPlaceholderRef.current?.mode === "move") && !multiMove.busy && !unscheduleBlocks.busy}
+            dropBusy={unscheduleBlocks.busy}
+            onDrop={() => { void unscheduleBlocks.drop(); }}
+            canEdit={isEditor}
+            renderJob={(props) => (
+              <PlaceholderJobChip
+                {...props}
+                onDragStart={isEditor ? () => startPlaceholderDrag(props.job, "move") : undefined}
+                onDragEnd={endDrag}
+                isDragging={draggingPlaceholderId === props.job.id}
+              />
+            )}
+            onDelete={(id) => deletePlaceholderMutation.mutate({ id })}
+            deletingId={deletePlaceholderMutation.isPending ? deletePlaceholderMutation.variables?.id : undefined}
+          />
+      )}
+
+      {/* ── Unscheduled CRM Jobs panel ─────────────────────────────────── */}
       {!isLoading && (() => {
         const buckets: UnscheduledJob[][] = [[], [], []];
         for (const j of visibleUnscheduledJobs) buckets[getBucketIndex(j.due_date)].push(j);
         buckets.forEach((b) => b.sort(sortByDue));
         return (
-          <div className="space-y-3" data-testid="card-unscheduled-jobs">
+          <div className="flex min-w-0 flex-col gap-3" data-testid="card-unscheduled-jobs">
             {/* Section header */}
             <div className="flex items-center gap-2 flex-wrap">
               <Briefcase className="h-4 w-4 text-muted-foreground" />
-              <h2 className="text-sm font-semibold text-foreground">Unscheduled Jobs</h2>
-              <Badge variant="secondary" className="ml-1 text-[10px]">{visibleUnscheduledJobs.length}</Badge>
+              <h2 className="text-sm font-semibold text-foreground">Unscheduled CRM Jobs</h2>
+              <Badge variant="secondary" className="text-[10px]">{visibleUnscheduledJobs.length}</Badge>
               <span className="text-xs text-muted-foreground">· all dates</span>
               {activeRegionNames !== null && (
                 <span className="text-xs text-muted-foreground">
@@ -4651,10 +4907,10 @@ export default function ScheduleBoard() {
 
             {visibleUnscheduledJobs.length === 0 ? (
               <div className="px-4 py-6 text-center text-sm text-muted-foreground italic bg-card border border-card-border rounded-lg">
-                No unscheduled jobs match the current filters.
+                No unscheduled CRM jobs match the current filters.
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="flex min-w-0 flex-col gap-3">
                 {UNSCHEDULED_BUCKETS.map((bucket, bi) => (
                   <div
                     key={bi}
@@ -4702,187 +4958,22 @@ export default function ScheduleBoard() {
         );
       })()}
 
-      {/* ── Resource Utilization panel ─────────────────────────────────── */}
-      {(() => {
-        const allUtilRegions = utilData?.regions ?? [];
-        const weeklyHours = utilData?.default_weekly_capacity_hours ?? 40;
-        const periodWeeks = utilData?.period_weeks ?? 1;
-        const capTotal = Math.round(weeklyHours * periodWeeks);
-        const capLabel = utilView === "week"
-          ? `${weeklyHours}h/wk`
-          : `~${capTotal}h/${utilView === "month" ? "mo" : "qtr"}`;
-
-        const toggleUtilRegion = (id: string) => {
-          setUtilRegions((prev) => {
-            const current = prev ?? new Set(allUtilRegions.map((r) => r.regionid_id));
-            const next = new Set(current);
-            if (next.has(id)) next.delete(id); else next.add(id);
-            if (next.size === allUtilRegions.length) return null;
-            return next;
-          });
-        };
-        const utilSelectAll = () => setUtilRegions(null);
-        const utilSelectNone = () => setUtilRegions(new Set());
-        const isUtilRegionSelected = (id: string) => utilRegions === null || utilRegions.has(id);
-
-        const visibleUtilRegions = (utilRegions === null
-          ? allUtilRegions
-          : allUtilRegions.filter((r) => utilRegions.has(r.regionid_id)))
-          // Show only resources that actually have jobs in the period.
-          .map((r) => ({
-            ...r,
-            technicians: (r.technicians ?? []).filter((t) => (t.job_count ?? 0) > 0),
-          }))
-          .filter((r) => r.technicians.length > 0);
-
-        const exportUtilizationCsv = () => {
-          const header = [
-            "Region",
-            "Technician",
-            "Job Count",
-            "Utilized Hours",
-            "Capacity Hours",
-            "Utilization %",
-          ];
-          const rows: string[][] = [];
-          for (const rg of visibleUtilRegions) {
-            for (const t of rg.technicians ?? []) {
-              const utilizedHours = (t.utilized_minutes ?? 0) / 60;
-              const capacityHours = (t.capacity_minutes ?? 0) / 60;
-              rows.push([
-                rg.region,
-                t.resource_name ?? "—",
-                String(t.job_count ?? 0),
-                utilizedHours.toFixed(2),
-                capacityHours.toFixed(2),
-                (t.utilization_pct ?? 0).toFixed(1),
-              ]);
-            }
-          }
-          const csv = [header, ...rows]
-            .map((row) => row.map(csvCell).join(","))
-            .join("\r\n");
-          const periodEnd = utilView === "week" ? addDaysISO(start, 6) : addDaysISO(addMonthsISO(start, 1), -1);
-          downloadCsv(`resource-utilization_${start}_to_${periodEnd}.csv`, csv);
-        };
-
-        return (
-          <div className="space-y-3" data-testid="panel-resource-utilization">
-            {/* Section header */}
-            <div className="flex items-center gap-2 flex-wrap">
-              <User className="h-4 w-4 text-muted-foreground" />
-              <h2 className="text-sm font-semibold text-foreground">Resource Utilization</h2>
-              <span className="text-xs text-muted-foreground">· {capLabel} capacity</span>
-              <div className="ml-auto flex items-center gap-1.5 flex-wrap">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-6 px-2 text-xs gap-1"
-                  onClick={exportUtilizationCsv}
-                  disabled={visibleUtilRegions.length === 0}
-                  data-testid="button-export-utilization-csv"
-                >
-                  <Download className="h-3 w-3" />
-                  Export CSV
-                </Button>
-                <span className="text-muted-foreground/40 text-xs">|</span>
-                <span className="text-xs text-muted-foreground shrink-0">Regions:</span>
-                <button
-                  onClick={utilSelectAll}
-                  className={`px-2 py-0.5 text-xs rounded border transition-colors ${utilRegions === null ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:bg-muted"}`}
-                >All</button>
-                <button
-                  onClick={utilSelectNone}
-                  className={`px-2 py-0.5 text-xs rounded border transition-colors ${utilRegions !== null && utilRegions.size === 0 ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:bg-muted"}`}
-                >None</button>
-                <span className="text-muted-foreground/40 text-xs">|</span>
-                {allUtilRegions.map((r) => (
-                  <button
-                    key={r.regionid_id}
-                    onClick={() => toggleUtilRegion(r.regionid_id)}
-                    className={`px-2 py-0.5 text-xs rounded border transition-colors ${isUtilRegionSelected(r.regionid_id) ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:bg-muted"}`}
-                  >
-                    {r.region}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Legend */}
-            <div className="flex items-center gap-3 text-xs text-muted-foreground flex-wrap">
-              <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-emerald-500 inline-block" /> Healthy (&lt;80%)</span>
-              <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-amber-500 inline-block" /> High (80–100%)</span>
-              <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-sm bg-red-500 inline-block" /> Over (&gt;100%)</span>
-            </div>
-
-            {utilLoading && (
-              <div className="space-y-2">
-                {Array.from({ length: 2 }).map((_, i) => <Skeleton key={i} className="h-24" />)}
-              </div>
-            )}
-
-            {!utilLoading && visibleUtilRegions.length === 0 && (
-              <div className="text-center text-sm text-muted-foreground py-6 italic">No regions selected.</div>
-            )}
-
-            <div className="space-y-3">
-              {visibleUtilRegions.map((rg) => {
-                const techs = rg.technicians ?? [];
-                const totalUtil = techs.reduce((s, t) => s + (t.utilized_minutes ?? 0), 0);
-                const totalCap = techs.reduce((s, t) => s + (t.capacity_minutes ?? 0), 0);
-                const regionPct = totalCap ? Math.round((totalUtil / totalCap) * 1000) / 10 : 0;
-                const rc = utilColors(regionPct);
-                return (
-                  <Card key={rg.regionid_id} className="border border-card-border shadow-sm" data-testid={`util-region-${rg.regionid_id}`}>
-                    <CardContent className="p-0">
-                      <div className="px-4 py-2.5 border-b border-border flex items-center gap-3">
-                        <h3 className="text-sm font-semibold flex-1">{rg.region}</h3>
-                        <RegionCapacityBadge
-                          utilizedMinutes={totalUtil}
-                          capacityMinutes={totalCap}
-                          techCount={techs.length}
-                          colorClass={regionPaletteEntry(rg.region).chip}
-                        />
-                        <span className={`text-sm font-bold tabular-nums ${rc.text}`}>{regionPct}% avg</span>
-                      </div>
-                      {techs.length === 0 ? (
-                        <div className="px-4 py-4 text-center text-xs text-muted-foreground italic">No technicians.</div>
-                      ) : (
-                        <div className="divide-y divide-border">
-                          {techs.map((t) => {
-                            const pct = t.utilization_pct ?? 0;
-                            const colors = utilColors(pct);
-                            const capH = Math.round((t.capacity_minutes ?? 0) / 60);
-                            return (
-                              <div key={t.technician_id} className="px-4 py-2 grid grid-cols-12 gap-3 items-center" data-testid={`util-tech-${t.technician_id}`}>
-                                <div className="col-span-3 min-w-0">
-                                  <div className="text-xs font-medium truncate">{t.resource_name ?? "—"}</div>
-                                  <div className="text-[10px] text-muted-foreground">{t.job_count} job{t.job_count !== 1 ? "s" : ""}</div>
-                                </div>
-                                <div className="col-span-6">
-                                  <div className={`relative h-4 w-full rounded ${colors.bg}`}>
-                                    <div className={`absolute top-0 left-0 h-4 rounded ${colors.bar} transition-all`} style={{ width: `${Math.min(100, pct)}%` }} />
-                                    {pct > 100 && <div className="absolute top-0 right-0 h-4 w-1 bg-red-700 rounded-r" />}
-                                  </div>
-                                </div>
-                                <div className={`col-span-2 text-xs font-semibold tabular-nums ${colors.text}`}>{pct.toFixed(1)}%</div>
-                                <div className="col-span-1 text-[10px] text-muted-foreground text-right tabular-nums whitespace-nowrap">
-                                  {fmtUtilHours(t.utilized_minutes ?? 0)} / {capH}h
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </CardContent>
-                  </Card>
-                );
-              })}
-            </div>
-          </div>
-        );
-      })()}
-
+      {multiMove.dialog && (
+        <MoveCalendarItemsDialog
+          items={multiMove.selectedItems}
+          technicians={[
+            ...potentialJobTechniciansFor(multiMove.dialog.technicianId),
+            ...(containsBooking(multiMove.selectedItems) ? [] : queueDestinations),
+          ]}
+          initial={multiMove.dialog}
+          busy={multiMove.busy}
+          completed={multiMove.completed}
+          errors={multiMove.errors}
+          onClose={multiMove.close}
+          onMove={multiMove.move}
+          onTargetChange={multiMove.resetFeedback}
+        />
+      )}
       {editing && (
         <EditBookingDialog
           row={editing}
@@ -4897,8 +4988,8 @@ export default function ScheduleBoard() {
       {addingBlock && (
         <AddBlockDialog
           technicianId={addingBlock.technicianId}
-          technicianName={addingBlock.technicianName}
-          technicians={potentialJobTechniciansFor(addingBlock.technicianId)}
+          technicianName={queueLabelFor(addingBlock.technicianId, addingBlock.regionName, addingBlock.technicianName)}
+          technicians={[...potentialJobTechniciansFor(addingBlock.technicianId), ...queueDestinations]}
           date={addingBlock.date}
           defaultColorIndex={regionColorIndex(addingBlock.regionName, "potential")}
           customDefaultColorIndex={regionColorIndex(addingBlock.regionName, "custom")}
@@ -4907,8 +4998,10 @@ export default function ScheduleBoard() {
       )}
       {editingBlock && (
         <EditBlockDialog
+          key={editingBlock.block.id}
           block={editingBlock.block}
-          technicianName={editingBlock.technicianName}
+          technicianName={queueLabelFor(editingBlock.block.technician_id, editingBlock.regionName, editingBlock.technicianName)}
+          technicians={[...scheduleBlockTechnicians, ...queueDestinations]}
           defaultColorIndex={regionColorIndex(
             editingBlock.regionName,
             editingBlock.block.block_type === "custom" ? "custom" : "standard",
@@ -4919,8 +5012,8 @@ export default function ScheduleBoard() {
       {editingPlaceholder && (
         <EditPlaceholderJobDialog
           job={editingPlaceholder.job}
-          technicianName={editingPlaceholder.technicianName}
-          technicians={potentialJobTechniciansFor(editingPlaceholder.job.technician_id)}
+          technicianName={queueLabelFor(editingPlaceholder.job.technician_id, editingPlaceholder.regionName, editingPlaceholder.technicianName)}
+          technicians={[...potentialJobTechniciansFor(editingPlaceholder.job.technician_id), ...queueDestinations]}
           defaultColorIndex={regionColorIndex(editingPlaceholder.regionName, "potential")}
           onClose={() => setEditingPlaceholder(null)}
         />
@@ -4952,5 +5045,6 @@ export default function ScheduleBoard() {
         </button>
       </div>
     </div>
+    </CalendarSelectionContext.Provider>
   );
 }

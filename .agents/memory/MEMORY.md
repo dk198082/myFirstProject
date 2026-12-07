@@ -2,7 +2,7 @@
 - [d365crm write-back endpoint schema quirks](d365crm-writeback-endpoints.md) — WO due date comes from cf_workordercustomerequipment; no msdyn_displayaddress; booking duration computed from end-start.
 - [Installing deps for a workspace-root file](pnpm-root-deps.md) — package tool can't add to pnpm workspace root; edit root package.json then `pnpm install`.
 - [api-server esbuild bundling gotchas](api-server-esbuild-bundling.md) — externalized deps must be runtime deps; packages that read their own files at runtime (e.g. connect-pg-simple table.sql) break when bundled.
-- [Azure auth in api-server](api-server-azure-auth.md) — MSAL login mounted under /api; session in Postgres; existing /api routes intentionally NOT yet gated (frontends have no login).
+- [Entra environment configuration](api-server-azure-auth.md) — deployment overrides and runtime-injected settings may differ from workspace settings; inspect actual authorization redirects.
 - [Entra login inside iframes](entra-login-iframe.md) — MS login can't be iframed; embedded Replit preview → "refused to connect". login() opens new tab when embedded, never in-frame; dev fix = open app in own tab.
 - [Archiving/removing an artifact](archiving-artifacts.md) — no archive callback; move dir out of artifacts/* glob, pnpm install, typecheck. Managed workflow can't be removeWorkflow'd; canvas frame auto-clears.
 - [/wb/* CRM-DB-unavailable handling](wb-crm-db-unavailable.md) — disabled/suspended Neon CRM endpoint → 503 {code:"CRM_DB_UNAVAILABLE"} via handleWbError; mixed handlers pass source:"mixed".
@@ -18,7 +18,12 @@
 - [Calendar Report text treatment](calendar-report-text-treatment.md) — PDF/Word reports use 11-point black text, full wrapping, unlabeled notes, and visually separated event boxes.
 - [Multi-day booking weekdays](multiday-booking-weekdays.md) — spanning CRM bookings cross week/month boundaries but omit interior weekends unless the booking explicitly starts or ends there.
 - [Potential Job technician scope](potential-job-technician-scope.md) — technician is required; coordinators use assigned regions, others use the selected/current technician’s region.
+- [Custom Block technician scope](custom-block-technician-scope.md) — reassignment choices must match calendar eligibility and exclude inactive technicians.
+- [Calendar multi-selection](calendar-multi-selection.md) — Ctrl/Cmd-click only, no selection box; group moves preserve durations and spacing, with off-screen destinations.
+- [Regional Unassigned schedules](regional-unassigned-schedules.md) — queues follow real techs; All Unassigned is one group with region swimlanes; blocks allow saved colors, without in-chip region badges.
 - [Autoscaled CRM ingestion](autoscaled-crm-ingestion.md) — active board reads must wake ingestion; an in-process timer alone cannot promise freshness after scale-to-zero.
+- [CRM booking deletion and replacement](crm-booking-deletion.md) — Dynamics corrections can replace booking GUIDs; stale mirror records create phantom dates and duplicates.
 - [Publishing a Node workspace with Python remnants](node-publish-python-remnants.md) — an unused Python manifest can trigger uv before artifact builds; verify web builds with artifact service env.
 
 - [Pro Forma app scope](pro-forma-app-scope.md) — standalone template-based app; leave calendar unchanged; use proposal views and entered tax for preview/PDF download.
+- [Invoice mirror completeness](invoice-mirror-completeness.md) — current work-order headers do not prove fee data is current; verify live CRM charges before treating empty proposal lines as authoritative.

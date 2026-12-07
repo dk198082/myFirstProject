@@ -5,6 +5,8 @@ import { z } from "zod";
 import { getCrmPool, isCrmConfigured, isCrmUnavailableError } from "../lib/crmDb.js";
 import { getCoordinatorDefault } from "../lib/coordinatorDefault.js";
 import { localPool } from "../lib/localDb.js";
+import { customJobDetailsSchema, customJobDetailColumns, customJobDetails, scheduleBlockColumns, CUSTOM_JOB_STATUSES } from "../lib/customJobDetails.js";
+import { potentialJobColumns, potentialJobExtraColumns, convertCustomBlockToPotential, scheduledPotentialDurationSql } from "../lib/unscheduledPotentialJobs.js";
 import { mirrorSavedBooking, refreshCrmIngestion } from "../lib/crmIngestion.js";
 import { getGraphAccessToken } from "../lib/graphMail.js";
 import {
@@ -12,8 +14,19 @@ import {
   mirrorPlaceholderJobDelete,
   mirrorScheduleBlockUpsert,
   mirrorScheduleBlockDelete,
+  type ScheduleBlockRow,
+  type PlaceholderJobRow,
 } from "../lib/crmMirror.js";
 import { bookingDaySpan } from "../lib/scheduleSpan.js";
+import {
+  bookingResourceSchema,
+  localScheduleAssignmentSchema,
+  scheduleBlockAssignmentSchema,
+  unscheduledCustomRegionId,
+  UNSCHEDULED_CUSTOM_PREFIX,
+  isUnassignedKey,
+  unassignedRegionId,
+} from "../lib/localScheduleAssignment.js";
 import {
   isDataverseConfigured,
   patchBooking,
@@ -69,7 +82,7 @@ const bookingUpdateSchema = z
   .object({
     start_time: isoOrNull.optional(),
     end_time: isoOrNull.optional(),
-    technician_id: z.string().min(1).nullable().optional(),
+    technician_id: bookingResourceSchema.nullable().optional(),
   })
   .refine(
     (v: { start_time?: string | null; end_time?: string | null; technician_id?: string | null }) =>
@@ -218,7 +231,7 @@ router.get("/wb/work-orders", requireLogin, async (req, res) => {
         `
         SELECT DISTINCT ON (booking_id)
                id, booking_id, work_order_id, start_time, end_time, technician_id, status, created_at, synced_at, error
-        FROM crm.booking_writebacks
+        FROM booking_writebacks
         WHERE booking_id = ANY($1::text[]) AND status = 'queued'
         ORDER BY booking_id, created_at DESC
         `,
@@ -287,7 +300,7 @@ router.patch("/wb/bookings/:bookingId", requireRole("editor"), async (req, res) 
     const workOrderId = existing.rows[0].work_order_id;
 
     const insert = await localPool.query<WritebackRow>(
-      `INSERT INTO crm.booking_writebacks
+      `INSERT INTO booking_writebacks
         (booking_id, work_order_id, start_time, end_time, technician_id, status)
        VALUES ($1, $2, $3, $4, $5, 'queued')
        RETURNING id, booking_id, work_order_id, start_time, end_time, technician_id, status, created_at, synced_at, error`,
@@ -339,7 +352,7 @@ router.post("/wb/work-orders/:workOrderId/booking", requireRole("editor"), async
     }
 
     const insert = await localPool.query<WritebackRow>(
-      `INSERT INTO crm.booking_writebacks
+      `INSERT INTO booking_writebacks
         (booking_id, work_order_id, start_time, end_time, technician_id, status)
        VALUES ($1, $2, $3, $4, $5, 'queued')
        RETURNING id, booking_id, work_order_id, start_time, end_time, technician_id, status, created_at, synced_at, error`,
@@ -645,15 +658,36 @@ router.get("/wb/work-orders/:workOrderId/detail", requireLogin, async (req, res)
 
 // ── Schedule blocks (Drive Time / PTO) ────────────────────────────────────────
 
+// Check a regional queue only when the caller is assigning/reassigning an
+// entry. Existing entries remain readable/editable during CRM mirror outages.
+async function validateLocalAssignment(assignment: string | undefined, res: Response): Promise<boolean> {
+  const regionId = assignment ? unassignedRegionId(assignment) ?? unscheduledCustomRegionId(assignment) : null;
+  if (!regionId) return true;
+  const region = await getCrmPool().query(
+    `SELECT territoryid FROM crm.territory
+     WHERE territoryid = $1::uuid AND COALESCE(is_deleted, false) = false`,
+    [regionId],
+  );
+  if (region.rows.length > 0) return true;
+  res.status(400).json({ error: "The selected region no longer exists. Refresh the schedule board and select a region." });
+  return false;
+}
+
 const createScheduleBlockSchema = z.object({
-  technician_id: z.string().min(1),
+  ...customJobDetailsSchema.shape,
+  technician_id: scheduleBlockAssignmentSchema,
   block_type: z.enum(["drive_time", "pto", "custom"]),
   title: z.string().nullable().optional(),
-  start_time: z.string().min(1),
-  end_time: z.string().min(1),
+  start_time: z.string().min(1).nullable().optional(),
+  end_time: z.string().min(1).nullable().optional(),
   notes: z.string().nullable().optional(),
   color_index: z.number().int().min(0).max(18).nullable().optional(),
-}).refine((value) => {
+}).refine(
+  ({ technician_id, block_type }) => !unscheduledCustomRegionId(technician_id) || block_type === "custom",
+  { message: "Only Custom blocks can be placed in Unscheduled Custom Jobs.", path: ["block_type"] },
+).refine((value) => {
+  if (unscheduledCustomRegionId(value.technician_id)) return true;
+  if (!value.start_time || !value.end_time) return false;
   const start = new Date(value.start_time);
   const end = new Date(value.end_time);
   return !Number.isNaN(start.getTime()) &&
@@ -666,19 +700,27 @@ const createScheduleBlockSchema = z.object({
 
 const updateScheduleBlockSchema = z
   .object({
-    technician_id: z.string().min(1).optional(),
+    ...customJobDetailsSchema.shape,
+    technician_id: scheduleBlockAssignmentSchema.optional(),
     block_type: z.enum(["drive_time", "pto", "custom"]).optional(),
     title: z.string().nullable().optional(),
-    start_time: z.string().min(1).optional(),
-    end_time: z.string().min(1).optional(),
+    start_time: z.string().min(1).nullable().optional(),
+    end_time: z.string().min(1).nullable().optional(),
     notes: z.string().nullable().optional(),
     color_index: z.number().int().min(0).max(18).nullable().optional(),
   })
   .refine((v) => Object.values(v).some((x) => x !== undefined), {
     message: "No fields to update",
   })
+  .refine(
+    ({ technician_id, block_type }) =>
+      !technician_id || !unscheduledCustomRegionId(technician_id) || !block_type || block_type === "custom",
+    { message: "Only Custom blocks can be placed in Unscheduled Custom Jobs.", path: ["block_type"] },
+  )
   .refine((value) => {
+    if (value.technician_id && unscheduledCustomRegionId(value.technician_id)) return true;
     if (value.start_time === undefined || value.end_time === undefined) return true;
+    if (!value.start_time || !value.end_time) return false;
     const start = new Date(value.start_time);
     const end = new Date(value.end_time);
     return !Number.isNaN(start.getTime()) &&
@@ -689,26 +731,48 @@ const updateScheduleBlockSchema = z
     path: ["end_time"],
   });
 
+async function validatePreferredTechnician(id: string | null | undefined, res: Response): Promise<boolean> {
+  if (!id) return true;
+  const result = await getCrmPool().query(
+    `SELECT br.bookableresourceid FROM crm.bookableresource br
+     JOIN crm.systemuser su ON su.systemuserid = br.userid
+     WHERE br.bookableresourceid = $1::uuid
+       AND COALESCE(br.is_deleted, false) = false
+       AND COALESCE(su.is_deleted, false) = false
+       AND COALESCE(su.isdisabled, false) = false
+       AND COALESCE(br.msdyn_displayonscheduleassistant, false) = true`,
+    [id],
+  );
+  if (result.rows.length) return true;
+  res.status(400).json({ error: "Select an eligible calendar technician or leave Technician blank." });
+  return false;
+}
+
 router.get("/wb/schedule-blocks", requireLogin, async (req, res) => {
-  const { start_date, end_date } = req.query as Record<string, string | undefined>;
+  const { start_date, end_date, scope } = req.query;
+  if (scope !== undefined && scope !== "unscheduled-custom") {
+    res.status(400).json({ error: "Invalid schedule block scope" });
+    return;
+  }
   try {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
+    const queued = scope === "unscheduled-custom";
+    const conditions = [`technician_id ${queued ? "LIKE" : "NOT LIKE"} $1`];
+    const params: unknown[] = [`${UNSCHEDULED_CUSTOM_PREFIX}%`];
+    if (queued) conditions.push("block_type = 'custom'");
     // Overlap semantics: return any block that intersects [start_date, end_date),
     // so multi-day blocks that started before the window are still included.
     // Strict > so a block ending exactly at midnight on start_date is excluded.
-    if (start_date) {
+    if (!queued && typeof start_date === "string" && start_date) {
       params.push(start_date);
       conditions.push(`end_time > $${params.length}::date`);
     }
-    if (end_date) {
+    if (!queued && typeof end_date === "string" && end_date) {
       params.push(end_date);
       conditions.push(`start_time < $${params.length}::date`);
     }
-    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const r = await localPool.query(
-      `SELECT id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at
-       FROM crm.schedule_blocks ${where} ORDER BY start_time`,
+      `SELECT ${scheduleBlockColumns}
+       FROM schedule_blocks WHERE ${conditions.join(" AND ")} ORDER BY start_time, id`,
       params,
     );
     res.json(
@@ -717,11 +781,12 @@ router.get("/wb/schedule-blocks", requireLogin, async (req, res) => {
         technician_id: row.technician_id,
         block_type: row.block_type,
         title: row.title ?? null,
-        start_time: row.start_time instanceof Date ? row.start_time.toISOString() : row.start_time,
-        end_time: row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
+        start_time: queued ? null : row.start_time instanceof Date ? row.start_time.toISOString() : row.start_time,
+        end_time: queued ? null : row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
         notes: row.notes ?? null,
         color_index: row.color_index ?? null,
         created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+        ...customJobDetails(row),
       })),
     );
   } catch (err) {
@@ -737,11 +802,17 @@ router.post("/wb/schedule-blocks", requireRole("editor"), async (req, res) => {
   }
   const { technician_id, block_type, title, start_time, end_time, notes, color_index } = parsed.data;
   try {
+    if (!await validateLocalAssignment(technician_id, res)) return;
+    if (!await validatePreferredTechnician(parsed.data.preferred_technician_id, res)) return;
+    const undated = !!unscheduledCustomRegionId(technician_id);
+    const extraColumns = customJobDetailColumns.filter(column => parsed.data[column] !== undefined);
+    const values = [technician_id, block_type, title ?? null, undated ? null : start_time, undated ? null : end_time, notes ?? null, color_index ?? null, ...extraColumns.map(column => parsed.data[column])];
+    const insertColumns = ["technician_id", "block_type", "title", "start_time", "end_time", "notes", "color_index", ...extraColumns];
     const r = await localPool.query(
-      `INSERT INTO crm.schedule_blocks (technician_id, block_type, title, start_time, end_time, notes, color_index)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at`,
-      [technician_id, block_type, title ?? null, start_time, end_time, notes ?? null, color_index ?? null],
+      `INSERT INTO schedule_blocks (${insertColumns.join(", ")})
+       VALUES (${values.map((_, index) => `$${index + 1}`).join(", ")})
+       RETURNING ${scheduleBlockColumns}`,
+      values,
     );
     const row = r.rows[0];
     void mirrorScheduleBlockUpsert(req.log, row);
@@ -750,11 +821,12 @@ router.post("/wb/schedule-blocks", requireRole("editor"), async (req, res) => {
       technician_id: row.technician_id,
       block_type: row.block_type,
       title: row.title ?? null,
-      start_time: row.start_time instanceof Date ? row.start_time.toISOString() : row.start_time,
-      end_time: row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
+      start_time: undated ? null : row.start_time instanceof Date ? row.start_time.toISOString() : row.start_time,
+      end_time: undated ? null : row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
       notes: row.notes ?? null,
       color_index: row.color_index ?? null,
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+      ...customJobDetails(row),
     });
   } catch (err) {
     handleWbError(req, res, err, "Failed to create schedule block", "Failed to create schedule block");
@@ -774,40 +846,65 @@ router.patch("/wb/schedule-blocks/:id", requireRole("editor"), async (req, res) 
   }
   const { technician_id, block_type, title, start_time, end_time, notes, color_index } = parsed.data;
   try {
+    if (!await validateLocalAssignment(technician_id, res)) return;
+    if (!await validatePreferredTechnician(parsed.data.preferred_technician_id, res)) return;
     const sets: string[] = [];
     const vals: unknown[] = [];
     if (technician_id !== undefined) { sets.push(`technician_id = $${vals.push(technician_id)}`); }
     if (block_type !== undefined) { sets.push(`block_type = $${vals.push(block_type)}`); }
     if (title !== undefined) { sets.push(`title = $${vals.push(title)}`); }
-    if (start_time !== undefined) { sets.push(`start_time = $${vals.push(start_time)}`); }
-    if (end_time !== undefined) { sets.push(`end_time = $${vals.push(end_time)}`); }
+    const assignmentExpr = technician_id !== undefined ? "$1::text" : "technician_id";
+    const startExpr = start_time !== undefined ? `$${vals.push(start_time)}::timestamptz` : "start_time";
+    const endExpr = end_time !== undefined ? `$${vals.push(end_time)}::timestamptz` : "end_time";
+    // Backlog rows are always undated, including older rows that had fabricated
+    // dates. Assignment to a dated lane must supply a valid interval atomically.
+    const isBacklogExpr = `${assignmentExpr} LIKE 'unassigned:custom:%'`;
+    sets.push(`start_time = CASE WHEN ${isBacklogExpr} THEN NULL ELSE ${startExpr} END`);
+    sets.push(`end_time = CASE WHEN ${isBacklogExpr} THEN NULL ELSE ${endExpr} END`);
     if (notes !== undefined) { sets.push(`notes = $${vals.push(notes)}`); }
     if (color_index !== undefined) { sets.push(`color_index = $${vals.push(color_index)}`); }
+    for (const column of customJobDetailColumns) {
+      if (parsed.data[column] !== undefined) sets.push(`${column} = $${vals.push(parsed.data[column])}`);
+    }
     if (sets.length === 0) {
       res.status(400).json({ error: "No fields to update" });
       return;
     }
-    vals.push(id);
+    const idParam = vals.push(id);
+    // Preserve the custom-only invariant even when a partial edit omits the
+    // assignment or the type. Apply the check atomically with the update.
+    const typeGuard = technician_id && unscheduledCustomRegionId(technician_id) && !block_type
+      ? " AND block_type = 'custom'"
+      : !technician_id && block_type && block_type !== "custom"
+        ? ` AND technician_id NOT LIKE $${vals.push(`${UNSCHEDULED_CUSTOM_PREFIX}%`)}`
+        : "";
+    const scheduleGuard = technician_id && !unscheduledCustomRegionId(technician_id) && (!start_time || !end_time)
+      ? " AND technician_id NOT LIKE 'unassigned:custom:%'"
+      : "";
     const r = await localPool.query(
-      `UPDATE crm.schedule_blocks SET ${sets.join(", ")} WHERE id = $${vals.length} RETURNING id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at`,
+      `UPDATE schedule_blocks SET ${sets.join(", ")} WHERE id = $${idParam}${typeGuard}${scheduleGuard}
+       AND (${isBacklogExpr} OR (${startExpr} IS NOT NULL AND ${endExpr} IS NOT NULL AND ${endExpr} > ${startExpr}))
+       RETURNING ${scheduleBlockColumns}`,
       vals,
     );
     if (r.rows.length === 0) {
-      res.status(404).json({ error: "Block not found" });
+      res.status(404).json({ error: typeGuard ? "Block not found or incompatible with the requested type or assignment" : "Block not found" });
       return;
     }
     const row = r.rows[0];
+    const undated = !!unscheduledCustomRegionId(row.technician_id);
     void mirrorScheduleBlockUpsert(req.log, row);
     res.json({
       id: row.id,
       technician_id: row.technician_id,
       block_type: row.block_type,
       title: row.title ?? null,
-      start_time: row.start_time instanceof Date ? row.start_time.toISOString() : row.start_time,
-      end_time: row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
+      start_time: undated ? null : row.start_time instanceof Date ? row.start_time.toISOString() : row.start_time,
+      end_time: undated ? null : row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
       notes: row.notes ?? null,
       color_index: row.color_index ?? null,
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+      ...customJobDetails(row),
     });
   } catch (err) {
     handleWbError(req, res, err, "Failed to update schedule block", "Failed to update schedule block");
@@ -822,7 +919,7 @@ router.delete("/wb/schedule-blocks/:id", requireRole("editor"), async (req, res)
   }
   try {
     const r = await localPool.query(
-      `DELETE FROM crm.schedule_blocks WHERE id = $1 RETURNING id`,
+      `DELETE FROM schedule_blocks WHERE id = $1 RETURNING id`,
       [id],
     );
     if (r.rows.length === 0) {
@@ -985,49 +1082,66 @@ router.get("/wb/service-locations/:locationId", requireLogin, async (req, res) =
 
 // ── Placeholder jobs ──────────────────────────────────────────────────────────
 
-const PLACEHOLDER_JOB_STATUSES = [
-  "Reminder Letter Sent",
-  "Quoted \u2013 No Purchase Order",
-  "Have Purchase Order",
-  "Have Credit Card",
-  "Cash in Advance",
-  "Credit Hold",
-] as const;
+const PLACEHOLDER_JOB_STATUSES = CUSTOM_JOB_STATUSES;
 
 const createPlaceholderJobSchema = z.object({
-  technician_id: z.string().min(1),
+  ...customJobDetailsSchema.shape,
+  technician_id: scheduleBlockAssignmentSchema,
   title: z.string().min(1),
   customer_name: z.string().nullable().optional(),
   city: z.string().nullable().optional(),
   state: z.string().nullable().optional(),
   service_location_id: z.string().nullable().optional(),
   color_index: z.number().int().min(0).max(18).nullable().optional(),
-  start_time: z.string().min(1),
-  end_time: z.string().min(1),
+  start_time: z.string().min(1).nullable().optional(),
+  end_time: z.string().min(1).nullable().optional(),
   notes: z.string().nullable().optional(),
   status: z.enum(PLACEHOLDER_JOB_STATUSES).nullable().optional(),
+}).refine(value => !!unscheduledCustomRegionId(value.technician_id) ||
+  (!!value.start_time && !!value.end_time && Number.isFinite(Date.parse(value.start_time)) && Date.parse(value.end_time) > Date.parse(value.start_time)),
+  { message: "Calendar Potential Jobs require valid start and end times.", path: ["end_time"] });
+
+router.post("/wb/schedule-blocks/:id/to-potential-job", requireRole("editor"), async (req, res) => {
+  const id = Number(req.params.id);
+  const body = z.object({ technician_id: z.string().refine(key => !!unscheduledCustomRegionId(key)).optional() }).safeParse(req.body);
+  if (!Number.isInteger(id) || id < 1 || !body.success) {
+    res.status(400).json({ error: "Invalid Custom Block or backlog region." });
+    return;
+  }
+  try {
+    if (!await validateLocalAssignment(body.data.technician_id, res)) return;
+    const row = await convertCustomBlockToPotential(id, body.data.technician_id);
+    if (!row) { res.status(404).json({ error: "Custom Block not found or not eligible for conversion." }); return; }
+    void mirrorPlaceholderJobUpsert(req.log, row);
+    void mirrorScheduleBlockDelete(req.log, id);
+    res.json(row);
+  } catch (error) {
+    handleWbError(req, res, error, "Failed to convert Custom Block", "Could not convert the Custom Block to a Potential Job", { source: "mixed" });
+  }
 });
 
 router.get("/wb/placeholder-jobs", requireLogin, async (req, res) => {
-  const { start_date, end_date } = req.query as Record<string, string | undefined>;
+  const { start_date, end_date, scope } = req.query as Record<string, string | undefined>;
+  if (scope !== undefined && scope !== "unscheduled-custom") { res.status(400).json({ error: "Invalid Potential Job scope" }); return; }
   try {
-    const conditions: string[] = [];
+    const queued = scope === "unscheduled-custom";
+    const conditions: string[] = [`technician_id ${queued ? "LIKE" : "NOT LIKE"} 'unassigned:custom:%'`];
     const params: unknown[] = [];
     // Overlap semantics: return any placeholder that intersects [start_date, end_date),
     // so multi-day placeholders that started before the window are still included.
     // Strict > so a placeholder ending exactly at midnight on start_date is excluded.
-    if (start_date) {
+    if (!queued && start_date) {
       params.push(start_date);
       conditions.push(`end_time > $${params.length}::date`);
     }
-    if (end_date) {
+    if (!queued && end_date) {
       params.push(end_date);
       conditions.push(`start_time < $${params.length}::date`);
     }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const r = await localPool.query(
-      `SELECT id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at
-       FROM crm.placeholder_jobs ${where} ORDER BY start_time`,
+      `SELECT ${potentialJobColumns}
+       FROM placeholder_jobs ${where} ORDER BY start_time`,
       params,
     );
     const serviceLocationIds = [
@@ -1086,6 +1200,8 @@ router.get("/wb/placeholder-jobs", requireLogin, async (req, res) => {
         end_time: row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
         notes: row.notes ?? null,
         status: row.status ?? null,
+        preferred_technician_id: row.preferred_technician_id ?? null,
+        duration_days: row.duration_days ?? null,
         created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
       })),
     );
@@ -1190,7 +1306,7 @@ router.get("/wb/search", requireLogin, async (req, res) => {
       start_time: Date | string;
     }>(
       `SELECT id, technician_id, title, customer_name, city, state, status, start_time
-       FROM crm.placeholder_jobs
+       FROM placeholder_jobs
        WHERE end_time > $1::date
          AND (
            customer_name ILIKE $2 OR
@@ -1329,11 +1445,16 @@ router.post("/wb/placeholder-jobs", requireRole("editor"), async (req, res) => {
   }
   const { technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status } = parsed.data;
   try {
+    if (!await validateLocalAssignment(technician_id, res)) return;
+    if (!await validatePreferredTechnician(parsed.data.preferred_technician_id, res)) return;
+    const queued = !!unscheduledCustomRegionId(technician_id);
+    const extra = potentialJobExtraColumns.filter(column => parsed.data[column] !== undefined);
+    const columns = ["technician_id", "title", "customer_name", "city", "state", "service_location_id", "color_index", "start_time", "end_time", "notes", "status", ...extra];
+    const values = [technician_id, title, customer_name ?? null, city ?? null, state ?? null, service_location_id ?? null, color_index ?? null, queued ? null : start_time, queued ? null : end_time, notes ?? null, status ?? null, ...extra.map(column => column === "duration_days" && !queued ? null : parsed.data[column])];
     const r = await localPool.query(
-      `INSERT INTO crm.placeholder_jobs (technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       RETURNING id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at`,
-      [technician_id, title, customer_name ?? null, city ?? null, state ?? null, service_location_id ?? null, color_index ?? null, start_time, end_time, notes ?? null, status ?? null],
+      `INSERT INTO placeholder_jobs (${columns.join(", ")})
+       VALUES (${values.map((_, index) => `$${index + 1}`).join(", ")})
+       RETURNING ${potentialJobColumns}`, values,
     );
     const row = r.rows[0];
     void mirrorPlaceholderJobUpsert(req.log, row);
@@ -1350,6 +1471,8 @@ router.post("/wb/placeholder-jobs", requireRole("editor"), async (req, res) => {
       end_time: row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
       notes: row.notes ?? null,
       status: row.status ?? null,
+      preferred_technician_id: row.preferred_technician_id ?? null,
+      duration_days: row.duration_days ?? null,
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     });
   } catch (err) {
@@ -1359,15 +1482,16 @@ router.post("/wb/placeholder-jobs", requireRole("editor"), async (req, res) => {
 
 const updatePlaceholderJobSchema = z
   .object({
-    technician_id: z.string().min(1).optional(),
+    ...customJobDetailsSchema.shape,
+    technician_id: scheduleBlockAssignmentSchema.optional(),
     title: z.string().min(1).optional(),
     customer_name: z.string().nullable().optional(),
     city: z.string().nullable().optional(),
     state: z.string().nullable().optional(),
     service_location_id: z.string().nullable().optional(),
     color_index: z.number().int().min(0).max(18).nullable().optional(),
-    start_time: z.string().min(1).optional(),
-    end_time: z.string().min(1).optional(),
+    start_time: z.string().min(1).nullable().optional(),
+    end_time: z.string().min(1).nullable().optional(),
     notes: z.string().nullable().optional(),
     status: z.enum(PLACEHOLDER_JOB_STATUSES).nullable().optional(),
   })
@@ -1388,6 +1512,8 @@ router.patch("/wb/placeholder-jobs/:id", requireRole("editor"), async (req, res)
   }
   const { technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status } = parsed.data;
   try {
+    if (!await validateLocalAssignment(technician_id, res)) return;
+    if (!await validatePreferredTechnician(parsed.data.preferred_technician_id, res)) return;
     const sets: string[] = [];
     const vals: unknown[] = [];
     if (technician_id !== undefined) { sets.push(`technician_id = $${vals.push(technician_id)}`); }
@@ -1397,17 +1523,38 @@ router.patch("/wb/placeholder-jobs/:id", requireRole("editor"), async (req, res)
     if (state !== undefined) { sets.push(`state = $${vals.push(state)}`); }
     if (service_location_id !== undefined) { sets.push(`service_location_id = $${vals.push(service_location_id)}`); }
     if (color_index !== undefined) { sets.push(`color_index = $${vals.push(color_index)}`); }
-    if (start_time !== undefined) { sets.push(`start_time = $${vals.push(start_time)}`); }
-    if (end_time !== undefined) { sets.push(`end_time = $${vals.push(end_time)}`); }
+    const assignmentExpr = technician_id !== undefined ? "$1::text" : "technician_id";
+    const queuedExpr = `${assignmentExpr} LIKE 'unassigned:custom:%'`;
+    const startExpr = start_time !== undefined ? `$${vals.push(start_time)}::timestamptz` : "start_time";
+    const endExpr = end_time !== undefined ? `$${vals.push(end_time)}::timestamptz` : "end_time";
+    sets.push(`start_time = CASE WHEN ${queuedExpr} THEN NULL ELSE ${startExpr} END`);
+    sets.push(`end_time = CASE WHEN ${queuedExpr} THEN NULL ELSE ${endExpr} END`);
     if (notes !== undefined) { sets.push(`notes = $${vals.push(notes)}`); }
     if (status !== undefined) { sets.push(`status = $${vals.push(status)}`); }
+    let backlogDurationExpr = "duration_days";
+    for (const column of potentialJobExtraColumns) {
+      if (parsed.data[column] === undefined) continue;
+      const valueExpr = `$${vals.push(parsed.data[column])}`;
+      if (column === "duration_days") backlogDurationExpr = valueExpr;
+      else sets.push(`${column} = ${valueExpr}`);
+    }
+    // PostgreSQL evaluates every SET expression against the old row: derive
+    // the estimate before clearing dates, including for calendar-created jobs.
+    sets.push(`duration_days = CASE WHEN ${queuedExpr}
+      THEN CASE WHEN start_time IS NOT NULL AND end_time > start_time
+        THEN ${scheduledPotentialDurationSql} ELSE ${backlogDurationExpr} END
+      ELSE NULL END`);
     if (sets.length === 0) {
       res.status(400).json({ error: "No fields to update" });
       return;
     }
     vals.push(id);
+    const scheduleGuard = technician_id && !unscheduledCustomRegionId(technician_id) && (!start_time || !end_time)
+      ? " AND technician_id NOT LIKE 'unassigned:custom:%'" : "";
     const r = await localPool.query(
-      `UPDATE crm.placeholder_jobs SET ${sets.join(", ")} WHERE id = $${vals.length} RETURNING id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at`,
+      `UPDATE placeholder_jobs SET ${sets.join(", ")} WHERE id = $${vals.length}${scheduleGuard}
+       AND (${queuedExpr} OR (${startExpr} IS NOT NULL AND ${endExpr} IS NOT NULL AND ${endExpr} > ${startExpr}))
+       RETURNING ${potentialJobColumns}`,
       vals,
     );
     if (r.rows.length === 0) {
@@ -1429,6 +1576,8 @@ router.patch("/wb/placeholder-jobs/:id", requireRole("editor"), async (req, res)
       end_time: row.end_time instanceof Date ? row.end_time.toISOString() : row.end_time,
       notes: row.notes ?? null,
       status: row.status ?? null,
+      preferred_technician_id: row.preferred_technician_id ?? null,
+      duration_days: row.duration_days ?? null,
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     });
   } catch (err) {
@@ -1444,7 +1593,7 @@ router.delete("/wb/placeholder-jobs/:id", requireRole("editor"), async (req, res
   }
   try {
     const r = await localPool.query(
-      `DELETE FROM crm.placeholder_jobs WHERE id = $1 RETURNING id`,
+      `DELETE FROM placeholder_jobs WHERE id = $1 RETURNING id`,
       [id],
     );
     if (r.rows.length === 0) {
@@ -1462,7 +1611,7 @@ router.get("/wb/writebacks", requireLogin, async (req, res) => {
   try {
     const r = await localPool.query<WritebackRow>(
       `SELECT id, booking_id, work_order_id, start_time, end_time, technician_id, status, created_at, synced_at, error
-       FROM crm.booking_writebacks
+       FROM booking_writebacks
        ORDER BY created_at DESC
        LIMIT 200`,
     );
@@ -1476,7 +1625,7 @@ router.get("/wb/writebacks", requireLogin, async (req, res) => {
 router.delete("/wb/writebacks/queued", requireRole("editor"), async (req, res) => {
   try {
     const r = await localPool.query<{ count: string }>(
-      `DELETE FROM crm.booking_writebacks WHERE status = 'queued' RETURNING id`,
+      `DELETE FROM booking_writebacks WHERE status = 'queued' RETURNING id`,
     );
     res.json({ deleted: r.rowCount ?? 0 });
   } catch (err) {
@@ -1775,7 +1924,7 @@ router.get("/wb/schedule-board", requireLogin, async (req, res) => {
           `
           SELECT DISTINCT ON (booking_id)
                  booking_id, start_time, end_time, technician_id
-          FROM crm.booking_writebacks
+          FROM booking_writebacks
           WHERE booking_id = ANY($1::text[]) AND status = 'queued'
           ORDER BY booking_id, created_at DESC
           `,
@@ -2186,7 +2335,7 @@ router.get("/wb/schedule-board", requireLogin, async (req, res) => {
         `
         SELECT DISTINCT ON (booking_id)
                booking_id, start_time, end_time, technician_id
-        FROM crm.booking_writebacks
+        FROM booking_writebacks
         WHERE booking_id = ANY($1::text[]) AND status = 'queued'
         ORDER BY booking_id, created_at DESC
         `,
@@ -2745,13 +2894,15 @@ router.get("/wb/resource-utilization", requireLogin, async (req, res) => {
     // just like real bookings, using the same per-day 8h cap. They live in the
     // local Postgres DB (not CRM), so they're merged in here after the CRM query.
     const placeholderResult = await localPool.query(
-      `SELECT technician_id, start_time, end_time FROM crm.placeholder_jobs
+      `SELECT technician_id, start_time, end_time FROM placeholder_jobs
        WHERE start_time < $2::date AND end_time > $1::date`,
       [rangeStart, rangeEnd],
     );
     const placeholderMinutesByTech = new Map<string, { minutes: number; count: number }>();
     for (const row of placeholderResult.rows) {
       const techId = row.technician_id as string;
+      // Regional queues are demand, not reserved technician capacity.
+      if (isUnassignedKey(techId)) continue;
       const jobStart = row.start_time instanceof Date ? row.start_time : new Date(row.start_time);
       const jobEnd = row.end_time instanceof Date ? row.end_time : new Date(row.end_time);
       const winStart = new Date(rangeStart + "T00:00:00Z");
@@ -3330,10 +3481,10 @@ router.post("/wb/sync", requireRole("editor"), async (req, res) => {
     }
 
     const queued = await localPool.query<WritebackRow>(
-      `UPDATE crm.booking_writebacks
+      `UPDATE booking_writebacks
        SET status = 'processing'
        WHERE id IN (
-         SELECT id FROM crm.booking_writebacks
+         SELECT id FROM booking_writebacks
          WHERE ${eligibility}
          ORDER BY created_at ASC
          FOR UPDATE SKIP LOCKED
@@ -3368,7 +3519,7 @@ router.post("/wb/sync", requireRole("editor"), async (req, res) => {
           });
         }
         await localPool.query(
-          `UPDATE crm.booking_writebacks SET status = 'synced', synced_at = now(), error = NULL WHERE id = $1`,
+          `UPDATE booking_writebacks SET status = 'synced', synced_at = now(), error = NULL WHERE id = $1`,
           [row.id],
         );
         syncedCount += 1;
@@ -3376,7 +3527,7 @@ router.post("/wb/sync", requireRole("editor"), async (req, res) => {
       } catch (err) {
         const message = err instanceof Error ? err.message : "Unknown error";
         await localPool.query(
-          `UPDATE crm.booking_writebacks SET status = 'failed', error = $2 WHERE id = $1`,
+          `UPDATE booking_writebacks SET status = 'failed', error = $2 WHERE id = $1`,
           [row.id, message],
         );
         failedCount += 1;
@@ -3412,11 +3563,11 @@ router.get("/wb/admin/sync-mirror", requireLogin, async (req, res) => {
 
     // Fetch all rows from both source tables
     const [pjSource, sbSource, pjMirrorIds, sbMirrorIds] = await Promise.all([
-      localPool.query<{ id: number; technician_id: string; title: string; customer_name: string | null; city: string | null; state: string | null; service_location_id: string | null; color_index: number | null; start_time: Date; end_time: Date; notes: string | null; status: string | null; created_at: Date }>(
-        `SELECT id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at FROM crm.placeholder_jobs ORDER BY id`
+      localPool.query<PlaceholderJobRow>(
+        `SELECT ${potentialJobColumns} FROM placeholder_jobs ORDER BY id`
       ),
-      localPool.query<{ id: number; technician_id: string; block_type: string; title: string | null; start_time: Date; end_time: Date; notes: string | null; color_index: number | null; created_at: Date }>(
-        `SELECT id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at FROM crm.schedule_blocks ORDER BY id`
+      localPool.query<ScheduleBlockRow>(
+        `SELECT ${scheduleBlockColumns} FROM schedule_blocks ORDER BY id`
       ),
       crmPool.query<{ id: number }>(`SELECT id FROM crm.placeholder_jobs`),
       crmPool.query<{ id: number }>(`SELECT id FROM crm.schedule_blocks`),
@@ -3458,13 +3609,30 @@ router.post("/wb/admin/sync-mirror", requireRole("editor"), async (req, res) => 
 
     // Fetch all rows from Replit source-of-truth
     const [pjSource, sbSource] = await Promise.all([
-      localPool.query<{ id: number; technician_id: string; title: string; customer_name: string | null; city: string | null; state: string | null; service_location_id: string | null; color_index: number | null; start_time: Date; end_time: Date; notes: string | null; status: string | null; created_at: Date }>(
-        `SELECT id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at FROM crm.placeholder_jobs ORDER BY id`
+      localPool.query<PlaceholderJobRow>(
+        `SELECT ${potentialJobColumns} FROM placeholder_jobs ORDER BY id`
       ),
-      localPool.query<{ id: number; technician_id: string; block_type: string; title: string | null; start_time: Date; end_time: Date; notes: string | null; color_index: number | null; created_at: Date }>(
-        `SELECT id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at FROM crm.schedule_blocks ORDER BY id`
+      localPool.query<ScheduleBlockRow>(
+        `SELECT ${scheduleBlockColumns} FROM schedule_blocks ORDER BY id`
       ),
     ]);
+
+    await crmPool.query(`ALTER TABLE crm.schedule_blocks
+        ALTER COLUMN start_time DROP NOT NULL,
+        ALTER COLUMN end_time DROP NOT NULL,
+        ADD COLUMN IF NOT EXISTS service_location_id text,
+        ADD COLUMN IF NOT EXISTS customer_name text,
+        ADD COLUMN IF NOT EXISTS city text,
+        ADD COLUMN IF NOT EXISTS state text,
+        ADD COLUMN IF NOT EXISTS status text,
+        ADD COLUMN IF NOT EXISTS preferred_technician_id text,
+        ADD COLUMN IF NOT EXISTS duration_days double precision`);
+
+    await crmPool.query(`ALTER TABLE crm.placeholder_jobs
+      ALTER COLUMN start_time DROP NOT NULL, ALTER COLUMN end_time DROP NOT NULL,
+      ADD COLUMN IF NOT EXISTS preferred_technician_id text,
+      ADD COLUMN IF NOT EXISTS duration_days double precision,
+      ADD COLUMN IF NOT EXISTS source_schedule_block_id integer`);
 
     // Upsert all rows from both tables into crm mirror (idempotent — ON CONFLICT DO UPDATE)
     let pjUpserted = 0;
@@ -3473,8 +3641,8 @@ router.post("/wb/admin/sync-mirror", requireRole("editor"), async (req, res) => 
       try {
         await crmPool.query(
           `INSERT INTO crm.placeholder_jobs
-             (id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             (id, technician_id, title, customer_name, city, state, service_location_id, color_index, start_time, end_time, notes, status, created_at, preferred_technician_id, duration_days, source_schedule_block_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
            ON CONFLICT (id) DO UPDATE SET
              technician_id = EXCLUDED.technician_id,
              title = EXCLUDED.title,
@@ -3487,8 +3655,11 @@ router.post("/wb/admin/sync-mirror", requireRole("editor"), async (req, res) => 
              end_time = EXCLUDED.end_time,
              notes = EXCLUDED.notes,
              status = EXCLUDED.status,
-             created_at = EXCLUDED.created_at`,
-          [row.id, row.technician_id, row.title, row.customer_name ?? null, row.city ?? null, row.state ?? null, row.service_location_id ?? null, row.color_index ?? null, row.start_time, row.end_time, row.notes ?? null, row.status ?? null, row.created_at],
+             created_at = EXCLUDED.created_at,
+             preferred_technician_id = EXCLUDED.preferred_technician_id,
+             duration_days = EXCLUDED.duration_days,
+             source_schedule_block_id = EXCLUDED.source_schedule_block_id`,
+          [row.id, row.technician_id, row.title, row.customer_name ?? null, row.city ?? null, row.state ?? null, row.service_location_id ?? null, row.color_index ?? null, row.start_time, row.end_time, row.notes ?? null, row.status ?? null, row.created_at, row.preferred_technician_id ?? null, row.duration_days ?? null, row.source_schedule_block_id ?? null],
         );
         pjUpserted++;
       } catch (e) {
@@ -3503,8 +3674,8 @@ router.post("/wb/admin/sync-mirror", requireRole("editor"), async (req, res) => 
       try {
         await crmPool.query(
           `INSERT INTO crm.schedule_blocks
-             (id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             (id, technician_id, block_type, title, start_time, end_time, notes, color_index, created_at, service_location_id, customer_name, city, state, status, preferred_technician_id, duration_days)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
            ON CONFLICT (id) DO UPDATE SET
              technician_id = EXCLUDED.technician_id,
              block_type = EXCLUDED.block_type,
@@ -3513,8 +3684,16 @@ router.post("/wb/admin/sync-mirror", requireRole("editor"), async (req, res) => 
              end_time = EXCLUDED.end_time,
              notes = EXCLUDED.notes,
              color_index = EXCLUDED.color_index,
-             created_at = EXCLUDED.created_at`,
-          [row.id, row.technician_id, row.block_type, row.title ?? null, row.start_time, row.end_time, row.notes ?? null, row.color_index ?? null, row.created_at],
+             created_at = EXCLUDED.created_at,
+             service_location_id = EXCLUDED.service_location_id,
+             customer_name = EXCLUDED.customer_name,
+             city = EXCLUDED.city,
+             state = EXCLUDED.state,
+             status = EXCLUDED.status,
+             preferred_technician_id = EXCLUDED.preferred_technician_id,
+             duration_days = EXCLUDED.duration_days`,
+          [row.id, row.technician_id, row.block_type, row.title ?? null, row.start_time, row.end_time, row.notes ?? null, row.color_index ?? null, row.created_at,
+            ...customJobDetailColumns.map(column => row[column] ?? null)],
         );
         sbUpserted++;
       } catch (e) {
@@ -4196,7 +4375,7 @@ router.get("/wb/calendar-report", requireRole("editor"), async (req, res) => {
       notes: string | null;
     }>(
       `SELECT technician_id, block_type, title, start_time, end_time, notes
-       FROM crm.schedule_blocks
+       FROM schedule_blocks
        WHERE start_time < $1::date
          AND (end_time IS NULL OR end_time > $2::date)
          AND technician_id = ANY($3::text[])
@@ -4233,7 +4412,7 @@ router.get("/wb/calendar-report", requireRole("editor"), async (req, res) => {
       notes: string | null;
     }>(
       `SELECT technician_id, title, customer_name, city, state, service_location_id, start_time, end_time, status, notes
-       FROM crm.placeholder_jobs
+       FROM placeholder_jobs
        WHERE start_time < $1::timestamptz
          AND (end_time IS NULL OR end_time > $2::timestamptz)
          AND technician_id = ANY($3::text[])

@@ -4,6 +4,7 @@ import {
   useCreateWbPlaceholderJob,
   getListWbScheduleBlocksQueryKey,
   getListWbPlaceholderJobsQueryKey,
+  getGetWbResourceUtilizationQueryKey,
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,10 @@ import { Loader2, Car, Sun, Pencil, User } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { ServiceLocationPicker } from "@/components/ServiceLocationPicker";
 import { ChipColorPicker } from "@/components/ChipColorPicker";
+import { CustomJobRegionField } from "@/components/CustomJobRegionField";
+import { CustomJobDetailsFields, initialCustomJobDetails, type CustomJobTechnician } from "@/components/CustomJobDetailsFields";
+import { customJobEndInput, customJobEndTime, isValidCustomJobDuration } from "@/lib/customJobDuration";
+import { customJobAssignment, type CustomJobRegion } from "@/lib/unscheduledCustomJobs";
 
 type EntryType = "drive_time" | "pto" | "custom" | "potential_job";
 
@@ -49,21 +54,20 @@ function fromLocalInput(local: string): string | null {
   return d.toISOString();
 }
 
+type BlockTarget =
+  | { technicianId: string; technicianName: string; technicians: Array<{ id: string; name: string; region: string }>; date: string; unscheduled?: never }
+  | { unscheduled: { regions: readonly CustomJobRegion[]; initialRegionId: string; technicians?: readonly CustomJobTechnician[] }; technicianId?: never; technicianName?: never; technicians?: never; date?: never };
+
 export function AddBlockDialog({
-  technicianId,
-  technicianName,
-  technicians,
+  technicianId = "",
+  technicianName = "Unscheduled Custom Jobs",
+  technicians = [],
+  unscheduled,
   date,
   defaultColorIndex = null,
   customDefaultColorIndex = null,
   onClose,
-}: {
-  technicianId: string;
-  technicianName: string;
-  /** Full active roster, ordered with the coordinator/selected region first. */
-  technicians: Array<{ id: string; name: string; region: string }>;
-  /** ISO date string "YYYY-MM-DD" */
-  date: string;
+}: BlockTarget & {
   /** Pre-selected palette index — defaults to the technician's region colour. */
   defaultColorIndex?: number | null;
   /** Pre-selected palette index for a new Custom block. */
@@ -74,17 +78,21 @@ export function AddBlockDialog({
   const queryClient = useQueryClient();
 
   const [entryType, setEntryType] = useState<EntryType>("potential_job");
+  const [regionId, setRegionId] = useState(unscheduled?.initialRegionId ?? "");
+  const region = unscheduled?.regions.find(option => option.id === regionId);
   const [selectedTechnicianId, setSelectedTechnicianId] = useState(() =>
     technicians.some((technician) => technician.id === technicianId) ? technicianId : "",
   );
   const [customTitle, setCustomTitle] = useState("");
+  const [customDetails, setCustomDetails] = useState(initialCustomJobDetails);
   const [serviceLocation, setServiceLocation] = useState<ServiceLocationValue | null>(null);
   const [customerName, setCustomerName] = useState("");
   const [city, setCity] = useState("");
   const [state, setStateVal] = useState("");
   const [jobStatus, setJobStatus] = useState("");
-  const [startTime, setStartTime] = useState(`${date}T08:00`);
-  const [endTime, setEndTime] = useState(`${date}T17:00`);
+  const [startTime, setStartTime] = useState(date ? `${date}T08:00` : "");
+  const [endTime, setEndTime] = useState(date ? `${date}T17:00` : "");
+  const calculatedEnd = entryType === "custom" ? customJobEndInput(startTime, customDetails.duration_days) : null;
   const [notes, setNotes] = useState("");
   const [colorIndex, setColorIndex] = useState<number | null>(defaultColorIndex);
   const [colorWasCustomized, setColorWasCustomized] = useState(false);
@@ -107,15 +115,17 @@ export function AddBlockDialog({
 
   const invalidateBlocks = () =>
     queryClient.invalidateQueries({ queryKey: getListWbScheduleBlocksQueryKey() });
-  const invalidatePlaceholders = () =>
-    queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+  const invalidatePlaceholders = () => {
+    void queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+    void queryClient.invalidateQueries({ queryKey: getGetWbResourceUtilizationQueryKey() });
+  };
 
   const createBlockMutation = useCreateWbScheduleBlock({
     mutation: {
       onSuccess: () => {
         toast({
           title: `${blockLabel} added`,
-          description: `Block added for ${technicianName}.`,
+          description: unscheduled ? `Added to Unscheduled Custom Jobs for ${region?.name}.` : `Block added for ${technicianName}.`,
         });
         invalidateBlocks();
         onClose();
@@ -138,7 +148,7 @@ export function AddBlockDialog({
           technicianName;
         toast({
           title: "Potential job added",
-          description: `Added for ${selectedTechnician}.`,
+          description: unscheduled ? `Added to Unscheduled Custom Jobs for ${region?.name}.` : `Added for ${selectedTechnician}.`,
         });
         invalidatePlaceholders();
         onClose();
@@ -165,8 +175,32 @@ export function AddBlockDialog({
   };
 
   const submit = () => {
+    if ((unscheduled || entryType === "custom") && !isValidCustomJobDuration(customDetails.duration_days)) {
+      toast({ title: "Invalid duration", description: "Enter duration in positive 0.5-day increments.", variant: "destructive" });
+      return;
+    }
+    if (unscheduled && !region) return;
+    if (region) {
+      createPlaceholderMutation.mutate({
+        data: {
+          technician_id: customJobAssignment(region.id),
+          title: customTitle.trim() || "Potential job",
+          notes: notes.trim() || null,
+          color_index: colorIndex,
+          ...customDetails,
+        },
+      });
+      return;
+    }
     const start = fromLocalInput(startTime);
-    const end = fromLocalInput(endTime);
+    let end = fromLocalInput(endTime);
+    if (entryType === "custom" && start && customDetails.duration_days != null) {
+      try { end = customJobEndTime(start, customDetails.duration_days); }
+      catch (error) {
+        toast({ title: "Invalid duration", description: error instanceof Error ? error.message : "Check the job duration.", variant: "destructive" });
+        return;
+      }
+    }
     if (!start || !end) {
       toast({ title: "Invalid times", description: "Please enter valid start and end times.", variant: "destructive" });
       return;
@@ -216,20 +250,23 @@ export function AddBlockDialog({
         end_time: end,
         notes: notes.trim() || null,
         color_index: colorIndex,
+        ...(entryType === "custom" ? customDetails : {}),
       },
     });
   };
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !isPending && onClose()}>
       <DialogContent className="w-[calc(100vw-2rem)] max-w-sm flex flex-col max-h-[90vh]">
         <DialogHeader className="shrink-0">
-          <DialogTitle>Add</DialogTitle>
-          <DialogDescription>{technicianName} · {date}</DialogDescription>
+          <DialogTitle>{unscheduled ? "Add Potential Job" : "Add"}</DialogTitle>
+          <DialogDescription>{unscheduled ? "Choose a region and enter the job details. Technician is optional; this job stays undated until scheduled." : `${technicianName} · ${date}`}</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 py-2 min-w-0 overflow-y-auto flex-1 pr-1">
-          {/* Entry type toggle */}
+          {unscheduled ? (
+            <CustomJobRegionField regions={unscheduled.regions} value={regionId} onChange={setRegionId} disabled={isPending} />
+          ) : (
           <div className="space-y-1.5">
             <Label>Type</Label>
             <div className="grid grid-cols-2 gap-2">
@@ -283,9 +320,10 @@ export function AddBlockDialog({
               </button>
             </div>
           </div>
+          )}
 
           {/* Custom title — only shown for custom blocks */}
-          {entryType === "custom" && (
+          {(unscheduled || entryType === "custom") && (
             <div className="space-y-1.5 min-w-0">
               <Label htmlFor="block-title">
                 Title <span className="text-muted-foreground">(optional)</span>
@@ -301,8 +339,12 @@ export function AddBlockDialog({
             </div>
           )}
 
+          {(unscheduled || entryType === "custom") && (
+            <CustomJobDetailsFields value={customDetails} onChange={setCustomDetails} technicians={unscheduled?.technicians ?? []} allowTechnician={!!unscheduled} />
+          )}
+
           {/* Potential job fields */}
-          {entryType === "potential_job" && (
+          {!unscheduled && entryType === "potential_job" && (
             <>
               <div className="space-y-1.5 min-w-0">
                 <Label htmlFor="ph-technician">
@@ -388,6 +430,7 @@ export function AddBlockDialog({
             </>
           )}
 
+          {!unscheduled && <>
           <div className="space-y-1.5 min-w-0">
             <Label htmlFor="block-start">Start time</Label>
             <Input
@@ -404,11 +447,13 @@ export function AddBlockDialog({
             <Input
               id="block-end"
               type="datetime-local"
-              value={endTime}
+              value={calculatedEnd ?? endTime}
+              readOnly={!!calculatedEnd}
               onChange={(e) => setEndTime(e.target.value)}
               className="w-full min-w-0 block"
             />
           </div>
+          </>}
 
           <ChipColorPicker
             value={colorIndex}
@@ -435,7 +480,7 @@ export function AddBlockDialog({
           <Button variant="ghost" onClick={onClose} disabled={isPending}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={isPending}>
+          <Button onClick={submit} disabled={isPending || (!!unscheduled && !region)} data-testid={unscheduled ? "button-save-unscheduled-custom-job" : undefined}>
             {isPending && <Loader2 className="h-4 w-4 animate-spin mr-1.5" />}
             Add
           </Button>

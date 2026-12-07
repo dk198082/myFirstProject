@@ -11,8 +11,9 @@ import { localPool } from "./lib/localDb";
 
 const app: Express = express();
 
-// Trust the Replit reverse proxy so secure cookies and the forwarded protocol
-// are handled correctly.
+// Trust the reverse proxy in front of this app (Replit's in dev, Azure App
+// Service/Container Apps' in production) so secure cookies and the forwarded
+// protocol/IP are handled correctly.
 app.set("trust proxy", 1);
 
 app.use(
@@ -34,19 +35,7 @@ app.use(
     },
   }),
 );
-// CORS_ORIGIN lets Azure deployments restrict cross-origin requests to the
-// deployed frontend origin(s) (comma-separated). Unset in single-container
-// deployments where the frontend is served from this same Express app.
-const corsOrigins = process.env.CORS_ORIGIN?.split(",")
-  .map((o) => o.trim())
-  .filter(Boolean);
-app.use(
-  cors(
-    corsOrigins?.length
-      ? { origin: corsOrigins, credentials: true }
-      : undefined,
-  ),
-);
+app.use(cors());
 // The calendar-report email route posts a base64-encoded PDF (~0.5–4 MB) so we
 // raise the JSON limit to 5 MB. All other routes stay well under this threshold
 // and Zod schema validation still guards what each handler actually accepts.
@@ -69,10 +58,8 @@ app.use(
     // not let connect-pg-simple create it — its bundled table.sql is not available
     // after esbuild bundling. The table needs columns sid (PK), sess (jsonb),
     // expire, plus an index on expire, in every environment (dev and production).
-    name: "fieldservice.sid",
     store: new PgSession({
       pool: localPool,
-      schemaName: "crm",
       tableName: "sessions",
       createTableIfMissing: false,
     }),
@@ -84,7 +71,7 @@ app.use(
     rolling: true,
     cookie: {
       httpOnly: true,
-      maxAge: 60 * 60 * 1000,
+      maxAge: 1000 * 60 * 60 * 24 * 30,
       // Development: the app is used inside the Replit preview iframe, where
       // the browser treats it as third-party and withholds SameSite=Lax
       // cookies. SameSite=None (which requires Secure) lets the embedded
@@ -92,68 +79,51 @@ app.use(
       // the Replit proxy (trust proxy is enabled above).
       // Production: keep the stricter Lax + auto-secure behavior.
       ...(process.env.NODE_ENV === "production"
-        ? {
-            secure: "auto" as const,
-            sameSite:
-            (process.env.COOKIE_SAME_SITE as "lax" | "none" | "strict") ??
-              "none",
-          }
-         : { secure: false, sameSite: "lax" }),
+        ? { secure: "auto" as const, sameSite: "lax" as const }
+        : { secure: true, sameSite: "none" as const }),
     },
   }),
 );
 
 app.use("/api", router);
+// AZURE: no router mounted above 404s an unmatched path itself, so without
+// this, an unknown /api/* path would fall through into the SPA static
+// fallbacks below (once STATIC_DIR serving is added for Azure) and wrongly
+// return 200 with index.html instead of 404.
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
 
-// Serve the built frontends when the corresponding STATIC_* env vars point
-// at compiled SPAs (the single-container Azure deployment pattern: this API
-// server also serves the static frontends from one origin, so the session
-// cookie stays same-site and only one Azure resource is needed). Unset in
-// local dev, where each Vite dev server serves its own frontend on its own
-// port instead.
-//
-// Pro Forma Service Invoice is mounted under /pro-forma-service-invoice/,
-// matching its own BASE_PATH (see artifacts/pro-forma-service-invoice's
-// .replit-artifact/artifact.toml and vite.config.ts) — mounted BEFORE the
-// Field Service Calendar's root catch-all below, since Express matches
-// middleware in registration order and the calendar's SPA fallback would
-// otherwise shadow this sub-path.
-const staticProFormaDir = process.env.STATIC_PRO_FORMA_DIR;
-if (staticProFormaDir) {
-  const resolvedProFormaDir = path.resolve(staticProFormaDir);
-  const proFormaIndex = path.join(resolvedProFormaDir, "index.html");
-  if (fs.existsSync(proFormaIndex)) {
-    app.use("/pro-forma-service-invoice", express.static(resolvedProFormaDir));
-    app.get(/^\/pro-forma-service-invoice(\/.*)?$/, (_req, res) => {
-      res.sendFile(proFormaIndex);
-    });
-  } else {
-    logger.warn(
-      { staticProFormaDir: resolvedProFormaDir },
-      "STATIC_PRO_FORMA_DIR is set but no index.html was found there; the Pro Forma Service Invoice app will not be served from this process.",
-    );
-  }
-}
-
-// Field Service Calendar owns the site root and is the catch-all SPA
-// fallback for anything not matched above and not under /api.
+// AZURE: in the single-container deployment this process serves both built
+// SPAs (field-service-schedule-board at "/", pro-forma-service-invoice at
+// "/invoice") alongside the API. STATIC_DIR is only set in that deployment;
+// locally/on Replit each frontend is served by its own Vite dev server on its
+// own port, so this whole block is a no-op there.
 const staticDir = process.env.STATIC_DIR;
 if (staticDir) {
-  const resolvedStaticDir = path.resolve(staticDir);
-  if (fs.existsSync(resolvedStaticDir)) {
-    app.use(express.static(resolvedStaticDir));
-    // Express 5's router (path-to-regexp v8) rejects a bare "*" pattern, so
-    // the SPA fallback is a path-less middleware instead of app.get("*", ...).
-    app.use((req, res, next) => {
-      if (req.method !== "GET" || req.path.startsWith("/api")) return next();
-      res.sendFile(path.join(resolvedStaticDir, "index.html"));
-    });
-  } else {
-    logger.warn(
-      { staticDir: resolvedStaticDir },
-      "STATIC_DIR is set but does not exist; the frontend will not be served from this process.",
-    );
+  // pro-forma-service-invoice is mounted at the more specific "/invoice" path
+  // first, so its static files and SPA fallback are matched before the
+  // schedule-board's root-level fallback would otherwise swallow them.
+  const invoiceDir = path.join(staticDir, "invoice");
+  const invoiceIndexHtml = path.join(invoiceDir, "index.html");
+  if (!fs.existsSync(invoiceIndexHtml)) {
+    throw new Error(`STATIC_DIR is set but "${invoiceIndexHtml}" does not exist. Did the pro-forma-service-invoice build run?`);
   }
+  app.use("/invoice", express.static(invoiceDir));
+  // AZURE: this app uses Express 5 (path-to-regexp v8), which rejects a bare
+  // "*" wildcard route ("Missing parameter name") — it must be named.
+  app.get("/invoice/*splat", (_req, res) => {
+    res.sendFile(invoiceIndexHtml);
+  });
+
+  const scheduleBoardIndexHtml = path.join(staticDir, "index.html");
+  if (!fs.existsSync(scheduleBoardIndexHtml)) {
+    throw new Error(`STATIC_DIR is set but "${scheduleBoardIndexHtml}" does not exist. Did the field-service-schedule-board build run?`);
+  }
+  app.use(express.static(staticDir));
+  app.get("/*splat", (_req, res) => {
+    res.sendFile(scheduleBoardIndexHtml);
+  });
 }
 
 export default app;

@@ -1,8 +1,12 @@
 import { useState } from "react";
 import {
   useUpdateWbScheduleBlock,
+  useUpdateWbPlaceholderJob,
+  getListWbPlaceholderJobsQueryKey,
+  getGetWbResourceUtilizationQueryKey,
   getListWbScheduleBlocksQueryKey,
   type ScheduleBlock,
+  type UpdateScheduleBlock,
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -24,6 +28,8 @@ import { Calendar } from "@/components/ui/calendar";
 import {
   Select,
   SelectContent,
+  SelectGroup,
+  SelectLabel,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -31,6 +37,10 @@ import {
 import { Label } from "@/components/ui/label";
 import { Loader2, Car, Sun, Pencil, CalendarIcon } from "lucide-react";
 import { ChipColorPicker } from "@/components/ChipColorPicker";
+import { CustomJobRegionField } from "@/components/CustomJobRegionField";
+import { CustomJobDetailsFields, initialCustomJobDetails } from "@/components/CustomJobDetailsFields";
+import { customJobEndInput, customJobEndTime, isValidCustomJobDuration } from "@/lib/customJobDuration";
+import { customJobAssignment, customJobRegionId, type CustomJobRegion } from "@/lib/unscheduledCustomJobs";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { format } from "date-fns";
@@ -39,7 +49,8 @@ type BlockType = "drive_time" | "pto" | "custom";
 
 const MINUTE_OPTIONS = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55];
 
-function toLocalInput(iso: string): string {
+function toLocalInput(iso: string | null): string {
+  if (!iso) return "";
   const d = new Date(iso);
   if (isNaN(d.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -168,11 +179,18 @@ function DateTimePicker({
 export function EditBlockDialog({
   block,
   technicianName,
+  technicians = [],
+  unscheduledRegions,
+  saveAsPotential = false,
   defaultColorIndex = null,
   onClose,
 }: {
   block: ScheduleBlock;
   technicianName: string;
+  /** Full active roster, ordered with the coordinator/assigned region first. */
+  technicians?: Array<{ id: string; name: string; region: string }>;
+  unscheduledRegions?: readonly CustomJobRegion[];
+  saveAsPotential?: boolean;
   /** Palette index to pre-select when block has no saved colour override. */
   defaultColorIndex?: number | null;
   onClose: () => void;
@@ -180,24 +198,42 @@ export function EditBlockDialog({
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
+  // Preserve the saved assignment without adding an ineligible technician
+  // back into the choices if the calendar roster changes while editing.
+  const technicianOptions = technicians;
+  const [selectedTechnicianId, setSelectedTechnicianId] = useState(block.technician_id);
+  const [regionId, setRegionId] = useState(() => customJobRegionId(block.technician_id) ?? "");
   const [blockType, setBlockType] = useState<BlockType>(
     block.block_type === "pto" ? "pto" : block.block_type === "custom" ? "custom" : "drive_time",
   );
   const [customTitle, setCustomTitle] = useState(block.title ?? "");
+  const [customDetails, setCustomDetails] = useState(() => initialCustomJobDetails(block));
+  const detailsUpdate = () => {
+    const { preferred_technician_id, ...details } = customDetails;
+    return {
+      ...details,
+      ...(preferred_technician_id !== (block.preferred_technician_id ?? null) ? { preferred_technician_id } : {}),
+    };
+  };
   const [startTime, setStartTime] = useState(toLocalInput(block.start_time));
   const [endTime, setEndTime] = useState(toLocalInput(block.end_time));
+  const durationChanged = customDetails.duration_days !== (block.duration_days ?? null);
+  const calculatedEnd = blockType === "custom" && durationChanged ? customJobEndInput(startTime, customDetails.duration_days) : null;
   const [notes, setNotes] = useState(block.notes ?? "");
   const [colorIndex, setColorIndex] = useState<number | null>(block.color_index ?? defaultColorIndex);
 
   const blockLabel =
     blockType === "drive_time" ? "Travel time" : blockType === "pto" ? "PTO" : customTitle.trim() || "Custom block";
 
-  const updateMutation = useUpdateWbScheduleBlock({
+  const updateBlockMutation = useUpdateWbScheduleBlock({
     mutation: {
-      onSuccess: () => {
+      onSuccess: (updatedBlock) => {
+        const updatedTechnicianName =
+          technicianOptions.find((technician) => technician.id === updatedBlock.technician_id)?.name ??
+          technicianName;
         toast({
           title: `${blockLabel} updated`,
-          description: `Block updated for ${technicianName}.`,
+          description: unscheduledRegions ? "Saved in Unscheduled Custom Jobs." : `Block updated for ${updatedTechnicianName}.`,
         });
         queryClient.invalidateQueries({ queryKey: getListWbScheduleBlocksQueryKey() });
         onClose();
@@ -212,9 +248,64 @@ export function EditBlockDialog({
     },
   });
 
+  const updatePotentialMutation = useUpdateWbPlaceholderJob({
+    mutation: {
+      onSuccess: () => {
+        void queryClient.invalidateQueries({ queryKey: getListWbPlaceholderJobsQueryKey() });
+        void queryClient.invalidateQueries({ queryKey: getGetWbResourceUtilizationQueryKey() });
+        toast({ title: "Potential Job updated", description: "Saved in Unscheduled Custom Jobs." });
+        onClose();
+      },
+      onError: error => toast({ title: "Could not update Potential Job", description: error instanceof Error ? error.message : "Please try again.", variant: "destructive" }),
+    },
+  });
+  const updateMutation = {
+    isPending: saveAsPotential ? updatePotentialMutation.isPending : updateBlockMutation.isPending,
+    mutate: ({ id, data }: { id: number; data: UpdateScheduleBlock }) => {
+      if (!saveAsPotential) { updateBlockMutation.mutate({ id, data }); return; }
+      const { block_type: _blockType, title, ...details } = data;
+      updatePotentialMutation.mutate({ id, data: { ...details, title: title || "Potential job" } });
+    },
+  };
+
   const submit = () => {
+    if (blockType === "custom" && !isValidCustomJobDuration(customDetails.duration_days)) {
+      toast({ title: "Invalid duration", description: "Enter duration in positive 0.5-day increments.", variant: "destructive" });
+      return;
+    }
+    if (unscheduledRegions && !regionId) return;
+    if (unscheduledRegions) {
+      const assignment = customJobAssignment(regionId);
+      updateMutation.mutate({
+        id: block.id,
+        data: {
+          ...(assignment !== block.technician_id ? { technician_id: assignment } : {}),
+          block_type: "custom",
+          title: customTitle.trim() || null,
+          notes: notes.trim() || null,
+          color_index: colorIndex,
+          ...detailsUpdate(),
+        },
+      });
+      return;
+    }
+    if (!unscheduledRegions && !selectedTechnicianId) {
+      toast({
+        title: "Technician required",
+        description: "Select a technician before saving this block.",
+        variant: "destructive",
+      });
+      return;
+    }
     const start = fromLocalInput(startTime);
-    const end = fromLocalInput(endTime);
+    let end = fromLocalInput(endTime);
+    if (blockType === "custom" && durationChanged && start && customDetails.duration_days != null) {
+      try { end = customJobEndTime(start, customDetails.duration_days); }
+      catch (error) {
+        toast({ title: "Invalid duration", description: error instanceof Error ? error.message : "Check the job duration.", variant: "destructive" });
+        return;
+      }
+    }
     if (!start || !end) {
       toast({
         title: "Invalid times",
@@ -234,25 +325,62 @@ export function EditBlockDialog({
     updateMutation.mutate({
       id: block.id,
       data: {
+        technician_id: selectedTechnicianId,
         block_type: blockType,
         title: blockType === "custom" ? customTitle.trim() || null : null,
         start_time: start,
         end_time: end,
         notes: notes.trim() || null,
+        // Saved colours persist across assignment changes, including queue lanes.
         color_index: colorIndex,
+        ...(blockType === "custom" ? detailsUpdate() : {}),
       },
     });
   };
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="w-[calc(100vw-2rem)] max-w-sm overflow-hidden">
+    <Dialog open onOpenChange={(o) => !o && !updateMutation.isPending && onClose()}>
+      <DialogContent className="w-[calc(100vw-2rem)] max-w-sm max-h-[90dvh] flex flex-col overflow-hidden">
         <DialogHeader>
-          <DialogTitle>Edit schedule block</DialogTitle>
+          <DialogTitle>{saveAsPotential ? "Edit Potential Job" : unscheduledRegions ? "Edit unscheduled custom job" : "Edit schedule block"}</DialogTitle>
           <DialogDescription>{technicianName}</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-2 min-w-0 overflow-hidden">
+        <div className="space-y-4 py-2 min-w-0 min-h-0 overflow-y-auto">
+          {unscheduledRegions ? (
+            <CustomJobRegionField regions={unscheduledRegions} value={regionId} onChange={setRegionId} disabled={updateMutation.isPending} />
+          ) : (
+          <>
+          <div className="space-y-1.5 min-w-0">
+            <Label htmlFor="block-edit-technician">
+              Technician <span className="text-destructive">*</span>
+            </Label>
+            <Select
+              value={selectedTechnicianId}
+              onValueChange={setSelectedTechnicianId}
+              disabled={updateMutation.isPending}
+            >
+              <SelectTrigger id="block-edit-technician" className="w-full" aria-required="true">
+                <SelectValue placeholder="Select a technician">
+                  {technicianOptions.find((technician) => technician.id === selectedTechnicianId)?.name ??
+                    (selectedTechnicianId === block.technician_id ? technicianName : undefined)}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {Array.from(new Set(technicianOptions.map((technician) => technician.region))).map((region) => (
+                  <SelectGroup key={region}>
+                    <SelectLabel>{region}</SelectLabel>
+                    {technicianOptions.filter((technician) => technician.region === region).map((technician) => (
+                      <SelectItem key={technician.id} value={technician.id}>
+                        {technician.name}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
           {/* Block type toggle */}
           <div className="space-y-1.5">
             <Label>Block type</Label>
@@ -296,6 +424,9 @@ export function EditBlockDialog({
             </div>
           </div>
 
+          </>
+          )}
+
           {/* Custom title — only shown for custom blocks */}
           {blockType === "custom" && (
             <div className="space-y-1.5 min-w-0">
@@ -313,15 +444,28 @@ export function EditBlockDialog({
             </div>
           )}
 
+          {blockType === "custom" && (
+            <CustomJobDetailsFields
+              value={customDetails}
+              onChange={setCustomDetails}
+              technicians={technicians}
+              allowTechnician={!!unscheduledRegions}
+            />
+          )}
+
+          {!unscheduledRegions && <>
           <div className="space-y-1.5 min-w-0">
             <Label>Start time</Label>
             <DateTimePicker id="block-start" value={startTime} onChange={setStartTime} />
           </div>
 
           <div className="space-y-1.5 min-w-0">
-            <Label>End time</Label>
-            <DateTimePicker id="block-end" value={endTime} onChange={setEndTime} />
+            <Label>End time{calculatedEnd ? " (from duration)" : ""}</Label>
+            {calculatedEnd
+              ? <Input id="block-end" type="datetime-local" value={calculatedEnd} readOnly />
+              : <DateTimePicker id="block-end" value={endTime} onChange={setEndTime} />}
           </div>
+          </>}
 
           <div className="space-y-1.5">
             <Label htmlFor="block-notes">
@@ -344,7 +488,7 @@ export function EditBlockDialog({
           <Button variant="ghost" onClick={onClose} disabled={updateMutation.isPending}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={updateMutation.isPending}>
+          <Button onClick={submit} disabled={updateMutation.isPending || (!!unscheduledRegions && !regionId)} data-testid={unscheduledRegions ? "button-save-unscheduled-custom-job" : undefined}>
             {updateMutation.isPending && (
               <Loader2 className="h-4 w-4 animate-spin mr-1.5" />
             )}
