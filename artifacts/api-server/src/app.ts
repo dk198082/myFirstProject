@@ -58,7 +58,9 @@ app.use(
     // not let connect-pg-simple create it — its bundled table.sql is not available
     // after esbuild bundling. The table needs columns sid (PK), sess (jsonb),
     // expire, plus an index on expire, in every environment (dev and production).
+    name: "fieldservice.sid",
     store: new PgSession({
+      schemaName: "crm",
       pool: localPool,
       tableName: "sessions",
       createTableIfMissing: false,
