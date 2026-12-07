@@ -1,18 +1,16 @@
-# Dependencies and build output are regenerated inside the image.
 node_modules
 **/node_modules
 **/dist
-**/.generated
-
-# Not needed in the image / not relevant to a container build.
+**/.vite
 .git
-.gitignore
+.agents
 attached_assets
+screenshots
+reports
 docs
-*.md
-!AZURE_DEPLOYMENT.md
-
-# Local env files must never be baked into the image — real secrets are
-# supplied as Azure App Settings / Container Apps secrets at deploy time.
+.config
+.cache
+.local
+*.log
 .env
 .env.*

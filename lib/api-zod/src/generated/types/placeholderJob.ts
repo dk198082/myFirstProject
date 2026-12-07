@@ -9,6 +9,7 @@ import type { PlaceholderJobStatus } from './placeholderJobStatus';
 
 export interface PlaceholderJob {
   id: number;
+  /** Assignment key. A resource UUID assigns a technician; unassigned:<territory UUID> retains regional ownership without assigning a technician. */
   technician_id: string;
   title: string;
   /** @nullable */
@@ -37,10 +38,23 @@ export interface PlaceholderJob {
      * @nullable
      */
   color_index?: number | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
+  /** @nullable */
+  preferred_technician_id?: string | null;
+  /**
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+  /**
+     * Null for undated Potential Jobs in Unscheduled Custom Jobs.
+     * @nullable
+     */
+  start_time: string | null;
+  /**
+     * Null until the Potential Job is scheduled.
+     * @nullable
+     */
+  end_time: string | null;
   /** @nullable */
   notes?: string | null;
   status?: PlaceholderJobStatus | null;

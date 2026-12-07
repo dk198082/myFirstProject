@@ -1,8 +1,8 @@
 import {
-  pgSchema,
   pgTable,
   serial,
   smallint,
+  doublePrecision,
   text,
   timestamp,
   index,
@@ -12,23 +12,27 @@ import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
-const crm = pgSchema("crm");
-
-export const scheduleBlocksTable = crm.table(
-
+export const scheduleBlocksTable = pgTable(
   "schedule_blocks",
   {
     id: serial("id").primaryKey(),
     technicianId: text("technician_id").notNull(),
     blockType: text("block_type").notNull(),
-    startTime: timestamp("start_time", { withTimezone: true }).notNull(),
-    endTime: timestamp("end_time", { withTimezone: true }).notNull(),
+    startTime: timestamp("start_time", { withTimezone: true }),
+    endTime: timestamp("end_time", { withTimezone: true }),
     notes: text("notes"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
     title: text("title"),
     colorIndex: smallint("color_index"),
+    serviceLocationId: text("service_location_id"),
+    customerName: text("customer_name"),
+    city: text("city"),
+    state: text("state"),
+    status: text("status"),
+    preferredTechnicianId: text("preferred_technician_id"),
+    durationDays: doublePrecision("duration_days"),
   },
   (table) => [
     index("idx_schedule_blocks_tech_time").on(

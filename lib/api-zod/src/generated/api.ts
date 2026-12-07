@@ -322,23 +322,36 @@ export const GetWbWorkOrderDetailResponse = zod.object({
 
 
 /**
- * @summary List Drive Time / PTO blocks for the given date range
+ * @summary List calendar schedule blocks or the separate Unscheduled Custom Jobs queue
  */
 export const ListWbScheduleBlocksQueryParams = zod.object({
+  "scope": zod.enum(['unscheduled-custom']).optional().describe('List Unscheduled Custom Jobs across all dates instead of calendar blocks.'),
   "start_date": zod.coerce.string().optional().describe('ISO date (YYYY-MM-DD) — inclusive lower bound on start_time'),
   "end_date": zod.coerce.string().optional().describe('ISO date (YYYY-MM-DD) — exclusive upper bound on start_time')
 })
 
+export const listWbScheduleBlocksResponseDurationDaysMin = 0.5;
+export const listWbScheduleBlocksResponseDurationDaysMultipleOf = 0.5;
+
+
+
 export const ListWbScheduleBlocksResponseItem = zod.object({
   "id": zod.number(),
-  "technician_id": zod.string(),
+  "technician_id": zod.string().describe('Assignment key: resource UUID for a technician, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> for an Unscheduled Custom Job.'),
   "block_type": zod.enum(['drive_time', 'pto', 'custom']),
   "title": zod.string().nullish().describe('Custom title (only used when block_type is \"custom\")'),
-  "start_time": zod.string().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().describe('ISO 8601 timestamp'),
+  "start_time": zod.string().nullable().describe('Scheduled ISO timestamp; null for Unscheduled Custom Jobs.'),
+  "end_time": zod.string().nullable().describe('Scheduled ISO timestamp; null for Unscheduled Custom Jobs.'),
   "notes": zod.string().nullish(),
   "color_index": zod.number().nullish().describe('0-15 palette index; null = match region default colour'),
-  "created_at": zod.string()
+  "created_at": zod.string(),
+  "service_location_id": zod.string().nullish(),
+  "customer_name": zod.string().nullish(),
+  "city": zod.string().nullish(),
+  "state": zod.string().nullish(),
+  "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
+  "preferred_technician_id": zod.string().nullish().describe('Optional technician for an undated job; does not change its regional backlog assignment.'),
+  "duration_days": zod.number().min(listWbScheduleBlocksResponseDurationDaysMin).multipleOf(listWbScheduleBlocksResponseDurationDaysMultipleOf).nullish().describe('Planned duration in half-day increments; one day is eight working hours, independent of scheduled dates.')
 })
 export const ListWbScheduleBlocksResponse = zod.array(ListWbScheduleBlocksResponseItem)
 
@@ -346,14 +359,26 @@ export const ListWbScheduleBlocksResponse = zod.array(ListWbScheduleBlocksRespon
 /**
  * @summary Create a Drive Time or PTO block for a technician
  */
+export const createWbScheduleBlockBodyDurationDaysMin = 0.5;
+export const createWbScheduleBlockBodyDurationDaysMultipleOf = 0.5;
+
+
+
 export const CreateWbScheduleBlockBody = zod.object({
-  "technician_id": zod.string(),
+  "technician_id": zod.string().describe('Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only).'),
   "block_type": zod.enum(['drive_time', 'pto', 'custom']),
   "title": zod.string().nullish().describe('Custom title (only used when block_type is \"custom\")'),
-  "start_time": zod.string().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().describe('ISO 8601 timestamp'),
+  "start_time": zod.string().nullish().describe('Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.'),
+  "end_time": zod.string().nullish().describe('Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.'),
   "notes": zod.string().nullish(),
-  "color_index": zod.number().nullish().describe('0-15 palette index; null = match region default colour')
+  "color_index": zod.number().nullish().describe('0-15 palette index; null = match region default colour'),
+  "service_location_id": zod.string().nullish(),
+  "customer_name": zod.string().nullish(),
+  "city": zod.string().nullish(),
+  "state": zod.string().nullish(),
+  "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
+  "preferred_technician_id": zod.string().nullish().describe('Optional technician preference; the job stays undated in its region\'s Unscheduled section.'),
+  "duration_days": zod.number().min(createWbScheduleBlockBodyDurationDaysMin).multipleOf(createWbScheduleBlockBodyDurationDaysMultipleOf).nullish().describe('Optional planned duration; one day is eight working hours.')
 })
 
 
@@ -364,26 +389,50 @@ export const UpdateWbScheduleBlockParams = zod.object({
   "id": zod.coerce.number()
 })
 
+export const updateWbScheduleBlockBodyDurationDaysMin = 0.5;
+export const updateWbScheduleBlockBodyDurationDaysMultipleOf = 0.5;
+
+
+
 export const UpdateWbScheduleBlockBody = zod.object({
-  "technician_id": zod.string().optional(),
+  "technician_id": zod.string().optional().describe('Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only).'),
   "block_type": zod.enum(['drive_time', 'pto', 'custom']).optional(),
   "title": zod.string().nullish().describe('Custom title (only used when block_type is \"custom\")'),
-  "start_time": zod.string().optional().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().optional().describe('ISO 8601 timestamp'),
+  "start_time": zod.string().nullish().describe('Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.'),
+  "end_time": zod.string().nullish().describe('Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.'),
   "notes": zod.string().nullish(),
-  "color_index": zod.number().nullish().describe('0-15 palette index; null to reset to region default colour')
+  "color_index": zod.number().nullish().describe('0-15 palette index; null to reset to region default colour'),
+  "service_location_id": zod.string().nullish(),
+  "customer_name": zod.string().nullish(),
+  "city": zod.string().nullish(),
+  "state": zod.string().nullish(),
+  "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
+  "preferred_technician_id": zod.string().nullish().describe('Send null to clear; omit to retain the saved technician preference.'),
+  "duration_days": zod.number().min(updateWbScheduleBlockBodyDurationDaysMin).multipleOf(updateWbScheduleBlockBodyDurationDaysMultipleOf).nullish().describe('Planned duration in half-day increments; null clears it and omission retains it.')
 })
+
+export const updateWbScheduleBlockResponseDurationDaysMin = 0.5;
+export const updateWbScheduleBlockResponseDurationDaysMultipleOf = 0.5;
+
+
 
 export const UpdateWbScheduleBlockResponse = zod.object({
   "id": zod.number(),
-  "technician_id": zod.string(),
+  "technician_id": zod.string().describe('Assignment key: resource UUID for a technician, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> for an Unscheduled Custom Job.'),
   "block_type": zod.enum(['drive_time', 'pto', 'custom']),
   "title": zod.string().nullish().describe('Custom title (only used when block_type is \"custom\")'),
-  "start_time": zod.string().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().describe('ISO 8601 timestamp'),
+  "start_time": zod.string().nullable().describe('Scheduled ISO timestamp; null for Unscheduled Custom Jobs.'),
+  "end_time": zod.string().nullable().describe('Scheduled ISO timestamp; null for Unscheduled Custom Jobs.'),
   "notes": zod.string().nullish(),
   "color_index": zod.number().nullish().describe('0-15 palette index; null = match region default colour'),
-  "created_at": zod.string()
+  "created_at": zod.string(),
+  "service_location_id": zod.string().nullish(),
+  "customer_name": zod.string().nullish(),
+  "city": zod.string().nullish(),
+  "state": zod.string().nullish(),
+  "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
+  "preferred_technician_id": zod.string().nullish().describe('Optional technician for an undated job; does not change its regional backlog assignment.'),
+  "duration_days": zod.number().min(updateWbScheduleBlockResponseDurationDaysMin).multipleOf(updateWbScheduleBlockResponseDurationDaysMultipleOf).nullish().describe('Planned duration in half-day increments; one day is eight working hours, independent of scheduled dates.')
 })
 
 
@@ -396,16 +445,24 @@ export const DeleteWbScheduleBlockParams = zod.object({
 
 
 /**
- * @summary List speculative/unconfirmed placeholder jobs for the given date range
+ * @summary Atomically convert a Custom Block into an undated Potential Job
  */
-export const ListWbPlaceholderJobsQueryParams = zod.object({
-  "start_date": zod.coerce.string().optional().describe('ISO date (YYYY-MM-DD) — inclusive lower bound on start_time'),
-  "end_date": zod.coerce.string().optional().describe('ISO date (YYYY-MM-DD) — exclusive upper bound on start_time')
+export const ConvertWbScheduleBlockToPotentialJobParams = zod.object({
+  "id": zod.coerce.number()
 })
 
-export const ListWbPlaceholderJobsResponseItem = zod.object({
+export const ConvertWbScheduleBlockToPotentialJobBody = zod.object({
+  "technician_id": zod.string().optional().describe('Destination unassigned:custom:<territory UUID>; omit for an existing backlog block.')
+})
+
+export const convertWbScheduleBlockToPotentialJobResponseDurationDaysMin = 0.5;
+export const convertWbScheduleBlockToPotentialJobResponseDurationDaysMultipleOf = 0.5;
+
+
+
+export const ConvertWbScheduleBlockToPotentialJobResponse = zod.object({
   "id": zod.number(),
-  "technician_id": zod.string(),
+  "technician_id": zod.string().describe('Assignment key. A resource UUID assigns a technician; unassigned:<territory UUID> retains regional ownership without assigning a technician.'),
   "title": zod.string(),
   "customer_name": zod.string().nullish(),
   "city": zod.string().nullish(),
@@ -414,8 +471,45 @@ export const ListWbPlaceholderJobsResponseItem = zod.object({
   "country": zod.string().nullish().describe('Country resolved from the linked CRM service location when available'),
   "service_location_id": zod.string().nullish().describe('CRM account ID of the linked service location (null when freeform)'),
   "color_index": zod.number().nullish().describe('0–18 index into the board\'s colour palette; null = match technician swimlane colour'),
-  "start_time": zod.string().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().describe('ISO 8601 timestamp'),
+  "preferred_technician_id": zod.string().nullish(),
+  "duration_days": zod.number().min(convertWbScheduleBlockToPotentialJobResponseDurationDaysMin).multipleOf(convertWbScheduleBlockToPotentialJobResponseDurationDaysMultipleOf).nullish(),
+  "start_time": zod.string().nullable().describe('Null for undated Potential Jobs in Unscheduled Custom Jobs.'),
+  "end_time": zod.string().nullable().describe('Null until the Potential Job is scheduled.'),
+  "notes": zod.string().nullish(),
+  "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
+  "created_at": zod.string()
+})
+
+
+/**
+ * @summary List speculative/unconfirmed placeholder jobs for the given date range
+ */
+export const ListWbPlaceholderJobsQueryParams = zod.object({
+  "scope": zod.enum(['unscheduled-custom']).optional().describe('Return undated Potential Jobs in the regional backlog instead of calendar jobs.'),
+  "start_date": zod.coerce.string().optional().describe('ISO date (YYYY-MM-DD) — inclusive lower bound on start_time'),
+  "end_date": zod.coerce.string().optional().describe('ISO date (YYYY-MM-DD) — exclusive upper bound on start_time')
+})
+
+export const listWbPlaceholderJobsResponseDurationDaysMin = 0.5;
+export const listWbPlaceholderJobsResponseDurationDaysMultipleOf = 0.5;
+
+
+
+export const ListWbPlaceholderJobsResponseItem = zod.object({
+  "id": zod.number(),
+  "technician_id": zod.string().describe('Assignment key. A resource UUID assigns a technician; unassigned:<territory UUID> retains regional ownership without assigning a technician.'),
+  "title": zod.string(),
+  "customer_name": zod.string().nullish(),
+  "city": zod.string().nullish(),
+  "state": zod.string().nullish(),
+  "postal_code": zod.string().nullish().describe('Postal code resolved from the linked CRM service location when available'),
+  "country": zod.string().nullish().describe('Country resolved from the linked CRM service location when available'),
+  "service_location_id": zod.string().nullish().describe('CRM account ID of the linked service location (null when freeform)'),
+  "color_index": zod.number().nullish().describe('0–18 index into the board\'s colour palette; null = match technician swimlane colour'),
+  "preferred_technician_id": zod.string().nullish(),
+  "duration_days": zod.number().min(listWbPlaceholderJobsResponseDurationDaysMin).multipleOf(listWbPlaceholderJobsResponseDurationDaysMultipleOf).nullish(),
+  "start_time": zod.string().nullable().describe('Null for undated Potential Jobs in Unscheduled Custom Jobs.'),
+  "end_time": zod.string().nullable().describe('Null until the Potential Job is scheduled.'),
   "notes": zod.string().nullish(),
   "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
   "created_at": zod.string()
@@ -426,16 +520,23 @@ export const ListWbPlaceholderJobsResponse = zod.array(ListWbPlaceholderJobsResp
 /**
  * @summary Create a placeholder job for a technician
  */
+export const createWbPlaceholderJobBodyDurationDaysMin = 0.5;
+export const createWbPlaceholderJobBodyDurationDaysMultipleOf = 0.5;
+
+
+
 export const CreateWbPlaceholderJobBody = zod.object({
-  "technician_id": zod.string(),
+  "technician_id": zod.string().describe('Resource UUID or unassigned:<territory UUID> for a regional Unassigned lane.'),
   "title": zod.string(),
   "customer_name": zod.string().nullish(),
   "city": zod.string().nullish(),
   "state": zod.string().nullish(),
   "service_location_id": zod.string().nullish().describe('CRM account ID of the linked service location'),
   "color_index": zod.number().nullish().describe('0–18 palette index; null = match region default colour'),
-  "start_time": zod.string().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().describe('ISO 8601 timestamp'),
+  "preferred_technician_id": zod.string().nullish(),
+  "duration_days": zod.number().min(createWbPlaceholderJobBodyDurationDaysMin).multipleOf(createWbPlaceholderJobBodyDurationDaysMultipleOf).nullish(),
+  "start_time": zod.string().nullish().describe('Required for calendar jobs; omitted for an undated Potential Job.'),
+  "end_time": zod.string().nullish().describe('Required for calendar jobs; omitted for an undated Potential Job.'),
   "notes": zod.string().nullish(),
   "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional()
 })
@@ -448,23 +549,35 @@ export const UpdateWbPlaceholderJobParams = zod.object({
   "id": zod.coerce.number()
 })
 
+export const updateWbPlaceholderJobBodyDurationDaysMin = 0.5;
+export const updateWbPlaceholderJobBodyDurationDaysMultipleOf = 0.5;
+
+
+
 export const UpdateWbPlaceholderJobBody = zod.object({
-  "technician_id": zod.string().optional(),
+  "technician_id": zod.string().optional().describe('Resource UUID or unassigned:<territory UUID>. Changing this assigns, unassigns, or transfers the Potential Job.'),
   "title": zod.string().optional(),
   "customer_name": zod.string().nullish(),
   "city": zod.string().nullish(),
   "state": zod.string().nullish(),
   "service_location_id": zod.string().nullish().describe('CRM account ID of the linked service location (null to clear)'),
   "color_index": zod.number().nullish().describe('0–18 palette index; null to reset to region default colour'),
-  "start_time": zod.string().optional().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().optional().describe('ISO 8601 timestamp'),
+  "preferred_technician_id": zod.string().nullish(),
+  "duration_days": zod.number().min(updateWbPlaceholderJobBodyDurationDaysMin).multipleOf(updateWbPlaceholderJobBodyDurationDaysMultipleOf).nullish(),
+  "start_time": zod.string().nullish().describe('Required when scheduling an undated job; cleared when returning to the backlog.'),
+  "end_time": zod.string().nullish().describe('Required when scheduling an undated job; cleared when returning to the backlog.'),
   "notes": zod.string().nullish(),
   "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional()
 })
 
+export const updateWbPlaceholderJobResponseDurationDaysMin = 0.5;
+export const updateWbPlaceholderJobResponseDurationDaysMultipleOf = 0.5;
+
+
+
 export const UpdateWbPlaceholderJobResponse = zod.object({
   "id": zod.number(),
-  "technician_id": zod.string(),
+  "technician_id": zod.string().describe('Assignment key. A resource UUID assigns a technician; unassigned:<territory UUID> retains regional ownership without assigning a technician.'),
   "title": zod.string(),
   "customer_name": zod.string().nullish(),
   "city": zod.string().nullish(),
@@ -473,8 +586,10 @@ export const UpdateWbPlaceholderJobResponse = zod.object({
   "country": zod.string().nullish().describe('Country resolved from the linked CRM service location when available'),
   "service_location_id": zod.string().nullish().describe('CRM account ID of the linked service location (null when freeform)'),
   "color_index": zod.number().nullish().describe('0–18 index into the board\'s colour palette; null = match technician swimlane colour'),
-  "start_time": zod.string().describe('ISO 8601 timestamp'),
-  "end_time": zod.string().describe('ISO 8601 timestamp'),
+  "preferred_technician_id": zod.string().nullish(),
+  "duration_days": zod.number().min(updateWbPlaceholderJobResponseDurationDaysMin).multipleOf(updateWbPlaceholderJobResponseDurationDaysMultipleOf).nullish(),
+  "start_time": zod.string().nullable().describe('Null for undated Potential Jobs in Unscheduled Custom Jobs.'),
+  "end_time": zod.string().nullable().describe('Null until the Potential Job is scheduled.'),
   "notes": zod.string().nullish(),
   "status": zod.union([zod.enum(['Reminder Letter Sent', 'Quoted – No Purchase Order', 'Have Purchase Order', 'Have Credit Card', 'Cash in Advance', 'Credit Hold']),zod.null()]).optional(),
   "created_at": zod.string()

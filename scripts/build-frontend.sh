@@ -9,6 +9,7 @@
 #   shop-floor            22578   /
 #   production-booking    25619   /production-booking/
 #   new-booking-schedule  23641   /new-booking-schedule/
+#   calibration           19864   /calibration/
 #
 # Usage:
 #   bash scripts/build-frontend.sh
@@ -30,5 +31,9 @@ PORT=25619 BASE_PATH=/production-booking/ NODE_ENV=production \
 echo "==> Building @workspace/new-booking-schedule"
 PORT=23641 BASE_PATH=/new-booking-schedule/ NODE_ENV=production \
   pnpm --filter @workspace/new-booking-schedule run build
+
+echo "==> Building @workspace/calibration"
+PORT=19864 BASE_PATH=/calibration/ NODE_ENV=production \
+  pnpm --filter @workspace/calibration run build
 
 echo "==> All frontend artifacts built successfully."

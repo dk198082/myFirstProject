@@ -1,5 +1,4 @@
 import {
-  pgSchema,
   pgTable,
   serial,
   text,
@@ -9,9 +8,7 @@ import {
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
-const crm = pgSchema("crm");
-
-export const bookingNotesTable = crm.table(
+export const bookingNotesTable = pgTable(
   "booking_notes",
   {
     id: serial("id").primaryKey(),

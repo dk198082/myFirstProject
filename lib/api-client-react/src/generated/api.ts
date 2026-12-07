@@ -21,6 +21,7 @@ import type {
 
 import type {
   BookingNote,
+  ConvertCustomBlockToPotentialJob,
   CreatePlaceholderJob,
   CreateScheduleBlock,
   DashboardSummary,
@@ -696,7 +697,7 @@ export const getListWbScheduleBlocksUrl = (params?: ListWbScheduleBlocksParams,)
 }
 
 /**
- * @summary List Drive Time / PTO blocks for the given date range
+ * @summary List calendar schedule blocks or the separate Unscheduled Custom Jobs queue
  */
 export const listWbScheduleBlocks = async (params?: ListWbScheduleBlocksParams, options?: RequestInit): Promise<ScheduleBlock[]> => {
 
@@ -743,7 +744,7 @@ export type ListWbScheduleBlocksQueryError = ErrorType<unknown>
 
 
 /**
- * @summary List Drive Time / PTO blocks for the given date range
+ * @summary List calendar schedule blocks or the separate Unscheduled Custom Jobs queue
  */
 
 export function useListWbScheduleBlocks<TData = Awaited<ReturnType<typeof listWbScheduleBlocks>>, TError = ErrorType<unknown>>(
@@ -975,6 +976,78 @@ export const useDeleteWbScheduleBlock = <TError = ErrorType<ErrorResponse>,
         TContext
       > => {
       return useMutation(getDeleteWbScheduleBlockMutationOptions(options));
+    }
+
+export const getConvertWbScheduleBlockToPotentialJobUrl = (id: number,) => {
+
+
+
+
+  return `/api/wb/schedule-blocks/${id}/to-potential-job`
+}
+
+/**
+ * @summary Atomically convert a Custom Block into an undated Potential Job
+ */
+export const convertWbScheduleBlockToPotentialJob = async (id: number,
+    convertCustomBlockToPotentialJob: ConvertCustomBlockToPotentialJob, options?: RequestInit): Promise<PlaceholderJob> => {
+
+  return customFetch<PlaceholderJob>(getConvertWbScheduleBlockToPotentialJobUrl(id),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      convertCustomBlockToPotentialJob,)
+  }
+);}
+
+
+
+
+export const getConvertWbScheduleBlockToPotentialJobMutationOptions = <TError = ErrorType<void>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof convertWbScheduleBlockToPotentialJob>>, TError,{id: number;data: BodyType<ConvertCustomBlockToPotentialJob>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof convertWbScheduleBlockToPotentialJob>>, TError,{id: number;data: BodyType<ConvertCustomBlockToPotentialJob>}, TContext> => {
+
+const mutationKey = ['convertWbScheduleBlockToPotentialJob'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof convertWbScheduleBlockToPotentialJob>>, {id: number;data: BodyType<ConvertCustomBlockToPotentialJob>}> = (props) => {
+          const {id,data} = props ?? {};
+
+          return  convertWbScheduleBlockToPotentialJob(id,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConvertWbScheduleBlockToPotentialJobMutationResult = NonNullable<Awaited<ReturnType<typeof convertWbScheduleBlockToPotentialJob>>>
+    export type ConvertWbScheduleBlockToPotentialJobMutationBody = BodyType<ConvertCustomBlockToPotentialJob>
+    export type ConvertWbScheduleBlockToPotentialJobMutationError = ErrorType<void>
+
+    /**
+ * @summary Atomically convert a Custom Block into an undated Potential Job
+ */
+export const useConvertWbScheduleBlockToPotentialJob = <TError = ErrorType<void>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof convertWbScheduleBlockToPotentialJob>>, TError,{id: number;data: BodyType<ConvertCustomBlockToPotentialJob>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof convertWbScheduleBlockToPotentialJob>>,
+        TError,
+        {id: number;data: BodyType<ConvertCustomBlockToPotentialJob>},
+        TContext
+      > => {
+      return useMutation(getConvertWbScheduleBlockToPotentialJobMutationOptions(options));
     }
 
 export const getListWbPlaceholderJobsUrl = (params?: ListWbPlaceholderJobsParams,) => {

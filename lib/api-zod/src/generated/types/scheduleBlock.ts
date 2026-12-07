@@ -5,10 +5,12 @@
  * Technician Dashboard API
  * OpenAPI spec version: 0.1.0
  */
+import type { PlaceholderJobStatus } from './placeholderJobStatus';
 import type { ScheduleBlockBlockType } from './scheduleBlockBlockType';
 
 export interface ScheduleBlock {
   id: number;
+  /** Assignment key: resource UUID for a technician, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> for an Unscheduled Custom Job. */
   technician_id: string;
   block_type: ScheduleBlockBlockType;
   /**
@@ -16,10 +18,16 @@ export interface ScheduleBlock {
      * @nullable
      */
   title?: string | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
+  /**
+     * Scheduled ISO timestamp; null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  start_time: string | null;
+  /**
+     * Scheduled ISO timestamp; null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  end_time: string | null;
   /** @nullable */
   notes?: string | null;
   /**
@@ -28,4 +36,24 @@ export interface ScheduleBlock {
      */
   color_index?: number | null;
   created_at: string;
+  /** @nullable */
+  service_location_id?: string | null;
+  /** @nullable */
+  customer_name?: string | null;
+  /** @nullable */
+  city?: string | null;
+  /** @nullable */
+  state?: string | null;
+  status?: PlaceholderJobStatus | null;
+  /**
+     * Optional technician for an undated job; does not change its regional backlog assignment.
+     * @nullable
+     */
+  preferred_technician_id?: string | null;
+  /**
+     * Planned duration in half-day increments; one day is eight working hours, independent of scheduled dates.
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
 }

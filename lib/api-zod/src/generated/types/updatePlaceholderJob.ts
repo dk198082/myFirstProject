@@ -8,6 +8,7 @@
 import type { PlaceholderJobStatus } from './placeholderJobStatus';
 
 export interface UpdatePlaceholderJob {
+  /** Resource UUID or unassigned:<territory UUID>. Changing this assigns, unassigns, or transfers the Potential Job. */
   technician_id?: string;
   title?: string;
   /** @nullable */
@@ -26,10 +27,23 @@ export interface UpdatePlaceholderJob {
      * @nullable
      */
   color_index?: number | null;
-  /** ISO 8601 timestamp */
-  start_time?: string;
-  /** ISO 8601 timestamp */
-  end_time?: string;
+  /** @nullable */
+  preferred_technician_id?: string | null;
+  /**
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+  /**
+     * Required when scheduling an undated job; cleared when returning to the backlog.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Required when scheduling an undated job; cleared when returning to the backlog.
+     * @nullable
+     */
+  end_time?: string | null;
   /** @nullable */
   notes?: string | null;
   status?: PlaceholderJobStatus | null;

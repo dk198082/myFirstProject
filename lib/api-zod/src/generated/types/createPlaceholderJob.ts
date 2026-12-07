@@ -8,6 +8,7 @@
 import type { PlaceholderJobStatus } from './placeholderJobStatus';
 
 export interface CreatePlaceholderJob {
+  /** Resource UUID or unassigned:<territory UUID> for a regional Unassigned lane. */
   technician_id: string;
   title: string;
   /** @nullable */
@@ -26,10 +27,23 @@ export interface CreatePlaceholderJob {
      * @nullable
      */
   color_index?: number | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
+  /** @nullable */
+  preferred_technician_id?: string | null;
+  /**
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+  /**
+     * Required for calendar jobs; omitted for an undated Potential Job.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Required for calendar jobs; omitted for an undated Potential Job.
+     * @nullable
+     */
+  end_time?: string | null;
   /** @nullable */
   notes?: string | null;
   status?: PlaceholderJobStatus | null;

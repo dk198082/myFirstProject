@@ -5,8 +5,13 @@
  * Technician Dashboard API
  * OpenAPI spec version: 0.1.0
  */
+import type { ListWbPlaceholderJobsScope } from './listWbPlaceholderJobsScope';
 
 export type ListWbPlaceholderJobsParams = {
+/**
+ * Return undated Potential Jobs in the regional backlog instead of calendar jobs.
+ */
+scope?: ListWbPlaceholderJobsScope;
 /**
  * ISO date (YYYY-MM-DD) — inclusive lower bound on start_time
  */

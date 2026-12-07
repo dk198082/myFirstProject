@@ -274,8 +274,15 @@ paths:
     get:
       operationId: listWbScheduleBlocks
       tags: [writeback]
-      summary: List Drive Time / PTO blocks for the given date range
+      summary: List calendar schedule blocks or the separate Unscheduled Custom Jobs queue
       parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [unscheduled-custom]
+          description: List Unscheduled Custom Jobs across all dates instead of calendar blocks.
         - name: start_date
           in: query
           required: false
@@ -377,12 +384,48 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /wb/schedule-blocks/{id}/to-potential-job:
+    post:
+      operationId: convertWbScheduleBlockToPotentialJob
+      tags: [writeback]
+      summary: Atomically convert a Custom Block into an undated Potential Job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConvertCustomBlockToPotentialJob"
+      responses:
+        "200":
+          description: Converted Potential Job, including on retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlaceholderJob"
+        "400":
+          description: Invalid conversion
+        "404":
+          description: Custom Block not found
+
   /wb/placeholder-jobs:
     get:
       operationId: listWbPlaceholderJobs
       tags: [writeback]
       summary: List speculative/unconfirmed placeholder jobs for the given date range
       parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [unscheduled-custom]
+          description: Return undated Potential Jobs in the regional backlog instead of calendar jobs.
         - name: start_date
           in: query
           required: false
@@ -1385,6 +1428,7 @@ components:
           type: integer
         technician_id:
           type: string
+          description: "Assignment key: resource UUID for a technician, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> for an Unscheduled Custom Job."
         block_type:
           type: string
           enum: [drive_time, pto, custom]
@@ -1392,11 +1436,11 @@ components:
           type: ["string", "null"]
           description: Custom title (only used when block_type is "custom")
         start_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Scheduled ISO timestamp; null for Unscheduled Custom Jobs.
         end_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Scheduled ISO timestamp; null for Unscheduled Custom Jobs.
         notes:
           type: ["string", "null"]
         color_index:
@@ -1404,13 +1448,34 @@ components:
           description: 0-15 palette index; null = match region default colour
         created_at:
           type: string
+        service_location_id:
+          type: ["string", "null"]
+        customer_name:
+          type: ["string", "null"]
+        city:
+          type: ["string", "null"]
+        state:
+          type: ["string", "null"]
+        status:
+          anyOf:
+            - $ref: "#/components/schemas/PlaceholderJobStatus"
+            - type: "null"
+        preferred_technician_id:
+          type: ["string", "null"]
+          description: Optional technician for an undated job; does not change its regional backlog assignment.
+        duration_days:
+          type: ["number", "null"]
+          minimum: 0.5
+          multipleOf: 0.5
+          description: Planned duration in half-day increments; one day is eight working hours, independent of scheduled dates.
 
     CreateScheduleBlock:
       type: object
-      required: [technician_id, block_type, start_time, end_time]
+      required: [technician_id, block_type]
       properties:
         technician_id:
           type: string
+          description: "Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only)."
         block_type:
           type: string
           enum: [drive_time, pto, custom]
@@ -1418,22 +1483,43 @@ components:
           type: ["string", "null"]
           description: Custom title (only used when block_type is "custom")
         start_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.
         end_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.
         notes:
           type: ["string", "null"]
         color_index:
           type: ["integer", "null"]
           description: 0-15 palette index; null = match region default colour
+        service_location_id:
+          type: ["string", "null"]
+        customer_name:
+          type: ["string", "null"]
+        city:
+          type: ["string", "null"]
+        state:
+          type: ["string", "null"]
+        status:
+          anyOf:
+            - $ref: "#/components/schemas/PlaceholderJobStatus"
+            - type: "null"
+        preferred_technician_id:
+          type: ["string", "null"]
+          description: Optional technician preference; the job stays undated in its region's Unscheduled section.
+        duration_days:
+          type: ["number", "null"]
+          minimum: 0.5
+          multipleOf: 0.5
+          description: Optional planned duration; one day is eight working hours.
 
     UpdateScheduleBlock:
       type: object
       properties:
         technician_id:
           type: string
+          description: "Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only)."
         block_type:
           type: string
           enum: [drive_time, pto, custom]
@@ -1441,16 +1527,43 @@ components:
           type: ["string", "null"]
           description: Custom title (only used when block_type is "custom")
         start_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.
         end_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.
         notes:
           type: ["string", "null"]
         color_index:
           type: ["integer", "null"]
           description: 0-15 palette index; null to reset to region default colour
+        service_location_id:
+          type: ["string", "null"]
+        customer_name:
+          type: ["string", "null"]
+        city:
+          type: ["string", "null"]
+        state:
+          type: ["string", "null"]
+        status:
+          anyOf:
+            - $ref: "#/components/schemas/PlaceholderJobStatus"
+            - type: "null"
+        preferred_technician_id:
+          type: ["string", "null"]
+          description: Send null to clear; omit to retain the saved technician preference.
+        duration_days:
+          type: ["number", "null"]
+          minimum: 0.5
+          multipleOf: 0.5
+          description: Planned duration in half-day increments; null clears it and omission retains it.
+
+    ConvertCustomBlockToPotentialJob:
+      type: object
+      properties:
+        technician_id:
+          type: string
+          description: Destination unassigned:custom:<territory UUID>; omit for an existing backlog block.
 
     PlaceholderJobStatus:
       type: string
@@ -1470,6 +1583,7 @@ components:
           type: integer
         technician_id:
           type: string
+          description: Assignment key. A resource UUID assigns a technician; unassigned:<territory UUID> retains regional ownership without assigning a technician.
         title:
           type: string
         customer_name:
@@ -1490,12 +1604,18 @@ components:
         color_index:
           type: ["integer", "null"]
           description: 0–18 index into the board's colour palette; null = match technician swimlane colour
+        preferred_technician_id:
+          type: ["string", "null"]
+        duration_days:
+          type: ["number", "null"]
+          minimum: 0.5
+          multipleOf: 0.5
         start_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Null for undated Potential Jobs in Unscheduled Custom Jobs.
         end_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Null until the Potential Job is scheduled.
         notes:
           type: ["string", "null"]
         status:
@@ -1507,10 +1627,11 @@ components:
 
     CreatePlaceholderJob:
       type: object
-      required: [technician_id, title, start_time, end_time]
+      required: [technician_id, title]
       properties:
         technician_id:
           type: string
+          description: Resource UUID or unassigned:<territory UUID> for a regional Unassigned lane.
         title:
           type: string
         customer_name:
@@ -1525,12 +1646,18 @@ components:
         color_index:
           type: ["integer", "null"]
           description: 0–18 palette index; null = match region default colour
+        preferred_technician_id:
+          type: ["string", "null"]
+        duration_days:
+          type: ["number", "null"]
+          minimum: 0.5
+          multipleOf: 0.5
         start_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Required for calendar jobs; omitted for an undated Potential Job.
         end_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Required for calendar jobs; omitted for an undated Potential Job.
         notes:
           type: ["string", "null"]
         status:
@@ -1543,6 +1670,7 @@ components:
       properties:
         technician_id:
           type: string
+          description: Resource UUID or unassigned:<territory UUID>. Changing this assigns, unassigns, or transfers the Potential Job.
         title:
           type: string
         customer_name:
@@ -1557,12 +1685,18 @@ components:
         color_index:
           type: ["integer", "null"]
           description: 0–18 palette index; null to reset to region default colour
+        preferred_technician_id:
+          type: ["string", "null"]
+        duration_days:
+          type: ["number", "null"]
+          minimum: 0.5
+          multipleOf: 0.5
         start_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Required when scheduling an undated job; cleared when returning to the backlog.
         end_time:
-          type: string
-          description: ISO 8601 timestamp
+          type: ["string", "null"]
+          description: Required when scheduling an undated job; cleared when returning to the backlog.
         notes:
           type: ["string", "null"]
         status:

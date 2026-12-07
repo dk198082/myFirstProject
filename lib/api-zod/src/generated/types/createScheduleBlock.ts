@@ -6,8 +6,10 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { CreateScheduleBlockBlockType } from './createScheduleBlockBlockType';
+import type { PlaceholderJobStatus } from './placeholderJobStatus';
 
 export interface CreateScheduleBlock {
+  /** Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only). */
   technician_id: string;
   block_type: CreateScheduleBlockBlockType;
   /**
@@ -15,10 +17,16 @@ export interface CreateScheduleBlock {
      * @nullable
      */
   title?: string | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
+  /**
+     * Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  end_time?: string | null;
   /** @nullable */
   notes?: string | null;
   /**
@@ -26,4 +34,24 @@ export interface CreateScheduleBlock {
      * @nullable
      */
   color_index?: number | null;
+  /** @nullable */
+  service_location_id?: string | null;
+  /** @nullable */
+  customer_name?: string | null;
+  /** @nullable */
+  city?: string | null;
+  /** @nullable */
+  state?: string | null;
+  status?: PlaceholderJobStatus | null;
+  /**
+     * Optional technician preference; the job stays undated in its region's Unscheduled section.
+     * @nullable
+     */
+  preferred_technician_id?: string | null;
+  /**
+     * Optional planned duration; one day is eight working hours.
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
 }

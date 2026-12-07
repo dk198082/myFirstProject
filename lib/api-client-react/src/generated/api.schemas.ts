@@ -175,89 +175,6 @@ export const ScheduleBlockBlockType = {
   custom: 'custom',
 } as const;
 
-export interface ScheduleBlock {
-  id: number;
-  technician_id: string;
-  block_type: ScheduleBlockBlockType;
-  /**
-     * Custom title (only used when block_type is "custom")
-     * @nullable
-     */
-  title?: string | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
-  /** @nullable */
-  notes?: string | null;
-  /**
-     * 0-15 palette index; null = match region default colour
-     * @nullable
-     */
-  color_index?: number | null;
-  created_at: string;
-}
-
-export type CreateScheduleBlockBlockType = typeof CreateScheduleBlockBlockType[keyof typeof CreateScheduleBlockBlockType];
-
-
-export const CreateScheduleBlockBlockType = {
-  drive_time: 'drive_time',
-  pto: 'pto',
-  custom: 'custom',
-} as const;
-
-export interface CreateScheduleBlock {
-  technician_id: string;
-  block_type: CreateScheduleBlockBlockType;
-  /**
-     * Custom title (only used when block_type is "custom")
-     * @nullable
-     */
-  title?: string | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
-  /** @nullable */
-  notes?: string | null;
-  /**
-     * 0-15 palette index; null = match region default colour
-     * @nullable
-     */
-  color_index?: number | null;
-}
-
-export type UpdateScheduleBlockBlockType = typeof UpdateScheduleBlockBlockType[keyof typeof UpdateScheduleBlockBlockType];
-
-
-export const UpdateScheduleBlockBlockType = {
-  drive_time: 'drive_time',
-  pto: 'pto',
-  custom: 'custom',
-} as const;
-
-export interface UpdateScheduleBlock {
-  technician_id?: string;
-  block_type?: UpdateScheduleBlockBlockType;
-  /**
-     * Custom title (only used when block_type is "custom")
-     * @nullable
-     */
-  title?: string | null;
-  /** ISO 8601 timestamp */
-  start_time?: string;
-  /** ISO 8601 timestamp */
-  end_time?: string;
-  /** @nullable */
-  notes?: string | null;
-  /**
-     * 0-15 palette index; null to reset to region default colour
-     * @nullable
-     */
-  color_index?: number | null;
-}
-
 export type PlaceholderJobStatus = typeof PlaceholderJobStatus[keyof typeof PlaceholderJobStatus];
 
 
@@ -270,8 +187,178 @@ export const PlaceholderJobStatus = {
   Credit_Hold: 'Credit Hold',
 } as const;
 
+export interface ScheduleBlock {
+  id: number;
+  /** Assignment key: resource UUID for a technician, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> for an Unscheduled Custom Job. */
+  technician_id: string;
+  block_type: ScheduleBlockBlockType;
+  /**
+     * Custom title (only used when block_type is "custom")
+     * @nullable
+     */
+  title?: string | null;
+  /**
+     * Scheduled ISO timestamp; null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  start_time: string | null;
+  /**
+     * Scheduled ISO timestamp; null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  end_time: string | null;
+  /** @nullable */
+  notes?: string | null;
+  /**
+     * 0-15 palette index; null = match region default colour
+     * @nullable
+     */
+  color_index?: number | null;
+  created_at: string;
+  /** @nullable */
+  service_location_id?: string | null;
+  /** @nullable */
+  customer_name?: string | null;
+  /** @nullable */
+  city?: string | null;
+  /** @nullable */
+  state?: string | null;
+  status?: PlaceholderJobStatus | null;
+  /**
+     * Optional technician for an undated job; does not change its regional backlog assignment.
+     * @nullable
+     */
+  preferred_technician_id?: string | null;
+  /**
+     * Planned duration in half-day increments; one day is eight working hours, independent of scheduled dates.
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+}
+
+export type CreateScheduleBlockBlockType = typeof CreateScheduleBlockBlockType[keyof typeof CreateScheduleBlockBlockType];
+
+
+export const CreateScheduleBlockBlockType = {
+  drive_time: 'drive_time',
+  pto: 'pto',
+  custom: 'custom',
+} as const;
+
+export interface CreateScheduleBlock {
+  /** Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only). */
+  technician_id: string;
+  block_type: CreateScheduleBlockBlockType;
+  /**
+     * Custom title (only used when block_type is "custom")
+     * @nullable
+     */
+  title?: string | null;
+  /**
+     * Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Required for calendar blocks; omitted or null for Unscheduled Custom Jobs.
+     * @nullable
+     */
+  end_time?: string | null;
+  /** @nullable */
+  notes?: string | null;
+  /**
+     * 0-15 palette index; null = match region default colour
+     * @nullable
+     */
+  color_index?: number | null;
+  /** @nullable */
+  service_location_id?: string | null;
+  /** @nullable */
+  customer_name?: string | null;
+  /** @nullable */
+  city?: string | null;
+  /** @nullable */
+  state?: string | null;
+  status?: PlaceholderJobStatus | null;
+  /**
+     * Optional technician preference; the job stays undated in its region's Unscheduled section.
+     * @nullable
+     */
+  preferred_technician_id?: string | null;
+  /**
+     * Optional planned duration; one day is eight working hours.
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+}
+
+export type UpdateScheduleBlockBlockType = typeof UpdateScheduleBlockBlockType[keyof typeof UpdateScheduleBlockBlockType];
+
+
+export const UpdateScheduleBlockBlockType = {
+  drive_time: 'drive_time',
+  pto: 'pto',
+  custom: 'custom',
+} as const;
+
+export interface UpdateScheduleBlock {
+  /** Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only). */
+  technician_id?: string;
+  block_type?: UpdateScheduleBlockBlockType;
+  /**
+     * Custom title (only used when block_type is "custom")
+     * @nullable
+     */
+  title?: string | null;
+  /**
+     * Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.
+     * @nullable
+     */
+  end_time?: string | null;
+  /** @nullable */
+  notes?: string | null;
+  /**
+     * 0-15 palette index; null to reset to region default colour
+     * @nullable
+     */
+  color_index?: number | null;
+  /** @nullable */
+  service_location_id?: string | null;
+  /** @nullable */
+  customer_name?: string | null;
+  /** @nullable */
+  city?: string | null;
+  /** @nullable */
+  state?: string | null;
+  status?: PlaceholderJobStatus | null;
+  /**
+     * Send null to clear; omit to retain the saved technician preference.
+     * @nullable
+     */
+  preferred_technician_id?: string | null;
+  /**
+     * Planned duration in half-day increments; null clears it and omission retains it.
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+}
+
+export interface ConvertCustomBlockToPotentialJob {
+  /** Destination unassigned:custom:<territory UUID>; omit for an existing backlog block. */
+  technician_id?: string;
+}
+
 export interface PlaceholderJob {
   id: number;
+  /** Assignment key. A resource UUID assigns a technician; unassigned:<territory UUID> retains regional ownership without assigning a technician. */
   technician_id: string;
   title: string;
   /** @nullable */
@@ -300,10 +387,23 @@ export interface PlaceholderJob {
      * @nullable
      */
   color_index?: number | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
+  /** @nullable */
+  preferred_technician_id?: string | null;
+  /**
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+  /**
+     * Null for undated Potential Jobs in Unscheduled Custom Jobs.
+     * @nullable
+     */
+  start_time: string | null;
+  /**
+     * Null until the Potential Job is scheduled.
+     * @nullable
+     */
+  end_time: string | null;
   /** @nullable */
   notes?: string | null;
   status?: PlaceholderJobStatus | null;
@@ -311,6 +411,7 @@ export interface PlaceholderJob {
 }
 
 export interface CreatePlaceholderJob {
+  /** Resource UUID or unassigned:<territory UUID> for a regional Unassigned lane. */
   technician_id: string;
   title: string;
   /** @nullable */
@@ -329,16 +430,30 @@ export interface CreatePlaceholderJob {
      * @nullable
      */
   color_index?: number | null;
-  /** ISO 8601 timestamp */
-  start_time: string;
-  /** ISO 8601 timestamp */
-  end_time: string;
+  /** @nullable */
+  preferred_technician_id?: string | null;
+  /**
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+  /**
+     * Required for calendar jobs; omitted for an undated Potential Job.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Required for calendar jobs; omitted for an undated Potential Job.
+     * @nullable
+     */
+  end_time?: string | null;
   /** @nullable */
   notes?: string | null;
   status?: PlaceholderJobStatus | null;
 }
 
 export interface UpdatePlaceholderJob {
+  /** Resource UUID or unassigned:<territory UUID>. Changing this assigns, unassigns, or transfers the Potential Job. */
   technician_id?: string;
   title?: string;
   /** @nullable */
@@ -357,10 +472,23 @@ export interface UpdatePlaceholderJob {
      * @nullable
      */
   color_index?: number | null;
-  /** ISO 8601 timestamp */
-  start_time?: string;
-  /** ISO 8601 timestamp */
-  end_time?: string;
+  /** @nullable */
+  preferred_technician_id?: string | null;
+  /**
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
+  /**
+     * Required when scheduling an undated job; cleared when returning to the backlog.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Required when scheduling an undated job; cleared when returning to the backlog.
+     * @nullable
+     */
+  end_time?: string | null;
   /** @nullable */
   notes?: string | null;
   status?: PlaceholderJobStatus | null;
@@ -1124,6 +1252,10 @@ limit?: number;
 
 export type ListWbScheduleBlocksParams = {
 /**
+ * List Unscheduled Custom Jobs across all dates instead of calendar blocks.
+ */
+scope?: ListWbScheduleBlocksScope;
+/**
  * ISO date (YYYY-MM-DD) — inclusive lower bound on start_time
  */
 start_date?: string;
@@ -1133,7 +1265,18 @@ start_date?: string;
 end_date?: string;
 };
 
+export type ListWbScheduleBlocksScope = typeof ListWbScheduleBlocksScope[keyof typeof ListWbScheduleBlocksScope];
+
+
+export const ListWbScheduleBlocksScope = {
+  'unscheduled-custom': 'unscheduled-custom',
+} as const;
+
 export type ListWbPlaceholderJobsParams = {
+/**
+ * Return undated Potential Jobs in the regional backlog instead of calendar jobs.
+ */
+scope?: ListWbPlaceholderJobsScope;
 /**
  * ISO date (YYYY-MM-DD) — inclusive lower bound on start_time
  */
@@ -1143,6 +1286,13 @@ start_date?: string;
  */
 end_date?: string;
 };
+
+export type ListWbPlaceholderJobsScope = typeof ListWbPlaceholderJobsScope[keyof typeof ListWbPlaceholderJobsScope];
+
+
+export const ListWbPlaceholderJobsScope = {
+  'unscheduled-custom': 'unscheduled-custom',
+} as const;
 
 export type SearchWbJobsParams = {
 /**

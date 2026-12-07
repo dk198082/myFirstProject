@@ -5,8 +5,13 @@
  * Technician Dashboard API
  * OpenAPI spec version: 0.1.0
  */
+import type { ListWbScheduleBlocksScope } from './listWbScheduleBlocksScope';
 
 export type ListWbScheduleBlocksParams = {
+/**
+ * List Unscheduled Custom Jobs across all dates instead of calendar blocks.
+ */
+scope?: ListWbScheduleBlocksScope;
 /**
  * ISO date (YYYY-MM-DD) — inclusive lower bound on start_time
  */

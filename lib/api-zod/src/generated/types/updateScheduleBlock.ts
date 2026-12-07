@@ -5,9 +5,11 @@
  * Technician Dashboard API
  * OpenAPI spec version: 0.1.0
  */
+import type { PlaceholderJobStatus } from './placeholderJobStatus';
 import type { UpdateScheduleBlockBlockType } from './updateScheduleBlockBlockType';
 
 export interface UpdateScheduleBlock {
+  /** Resource UUID, unassigned:<territory UUID> for a calendar Unassigned lane, or unassigned:custom:<territory UUID> (custom blocks only). */
   technician_id?: string;
   block_type?: UpdateScheduleBlockBlockType;
   /**
@@ -15,10 +17,16 @@ export interface UpdateScheduleBlock {
      * @nullable
      */
   title?: string | null;
-  /** ISO 8601 timestamp */
-  start_time?: string;
-  /** ISO 8601 timestamp */
-  end_time?: string;
+  /**
+     * Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.
+     * @nullable
+     */
+  start_time?: string | null;
+  /**
+     * Scheduled ISO timestamp. Unscheduled Custom Jobs have no date until assigned.
+     * @nullable
+     */
+  end_time?: string | null;
   /** @nullable */
   notes?: string | null;
   /**
@@ -26,4 +34,24 @@ export interface UpdateScheduleBlock {
      * @nullable
      */
   color_index?: number | null;
+  /** @nullable */
+  service_location_id?: string | null;
+  /** @nullable */
+  customer_name?: string | null;
+  /** @nullable */
+  city?: string | null;
+  /** @nullable */
+  state?: string | null;
+  status?: PlaceholderJobStatus | null;
+  /**
+     * Send null to clear; omit to retain the saved technician preference.
+     * @nullable
+     */
+  preferred_technician_id?: string | null;
+  /**
+     * Planned duration in half-day increments; null clears it and omission retains it.
+     * @minimum 0.5
+     * @nullable
+     */
+  duration_days?: number | null;
 }

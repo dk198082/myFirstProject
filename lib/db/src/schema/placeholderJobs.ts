@@ -1,8 +1,9 @@
 import {
-  pgSchema,
   pgTable,
   serial,
   smallint,
+  integer,
+  doublePrecision,
   text,
   timestamp,
   index,
@@ -10,9 +11,7 @@ import {
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
-const crm = pgSchema("crm");
-
-export const placeholderJobsTable = crm.table(
+export const placeholderJobsTable = pgTable(
   "placeholder_jobs",
   {
     id: serial("id").primaryKey(),
@@ -21,11 +20,15 @@ export const placeholderJobsTable = crm.table(
     customerName: text("customer_name"),
     city: text("city"),
     state: text("state"),
-    startTime: timestamp("start_time", { withTimezone: true }).notNull(),
-    endTime: timestamp("end_time", { withTimezone: true }).notNull(),
+    startTime: timestamp("start_time", { withTimezone: true }),
+    endTime: timestamp("end_time", { withTimezone: true }),
     notes: text("notes"),
     serviceLocationId: text("service_location_id"),
     colorIndex: smallint("color_index"),
+    status: text("status"),
+    durationDays: doublePrecision("duration_days"),
+    preferredTechnicianId: text("preferred_technician_id"),
+    sourceScheduleBlockId: integer("source_schedule_block_id").unique("placeholder_jobs_source_schedule_block_id_key"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
