@@ -43,6 +43,10 @@ function NavLink({ href, alias, children }: { href: string; alias?: string; chil
   );
 }
 
+const isEmbedded =
+  typeof window !== "undefined" &&
+  window.self !== window.top;
+
 function HeaderUser() {
   const { user, logout } = useAuth();
 
@@ -75,6 +79,7 @@ function HeaderUser() {
           )}
         </div>
       </div>
+      {!isEmbedded && (
       <Button
         variant="ghost"
         size="sm"
@@ -83,6 +88,8 @@ function HeaderUser() {
       >
         <LogOut className="h-4 w-4" /> Sign out
       </Button>
+      )}
+
     </div>
   );
 }
